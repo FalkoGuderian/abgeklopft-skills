@@ -14,7 +14,11 @@ Beispiele:
 Braucht das Paket `cryptography` (pip install cryptography).
 Rückgabewert: 0 = alle Prüfberichte echt, 1 = mindestens ein Prüfbericht nicht belastbar (verändert, Signatur
 ungültig, unbekannter oder gesperrter Schlüssel, Schlüssel zum Zeitpunkt nicht gültig, widerrufen, Format),
-2 = Profil oder Schlüssel nicht ladbar, 3 = alle echt, aber der Widerrufsstatus war nicht prüfbar.
+2 = Profil oder Schlüssel nicht ladbar, 3 = alle echt, aber der Widerrufsstatus war nicht prüfbar,
+4 = kryptografisch in Ordnung, aber mindestens ein Bericht nur mit dem Pilot-/Beispielschlüssel signiert (keine echte Prüfung).
+Rangfolge bei mehreren Befunden: 2 (nicht ladbar) vor 1 (harter Fehler: Fälschung, ungültig, abgelaufen-mit-Fehler, widerrufen, Format)
+vor 3 (Widerrufsstatus nicht prüfbar) vor 4 (Pilot) vor 0. Pilotberichte werden in der Zusammenfassung getrennt gezählt
+(nicht als echte S2/S3); `--json` trägt `pilot_berichte` und je Eintrag `pilot`.
 Regeln: Zertifikatskette (Wurzel -> Signierschlüssel), Schlüsselzeitraum, Sperre, Widerrufsliste (/1 und /2).
 
 Unterstützte Formate: Beispielprofile (abgeklopft.de/<name>.json, mit signierten Prüfberichten) und
@@ -60,8 +64,10 @@ KENNUNG = re.compile(r"^AK-[0-9A-F]{4}-[0-9A-F]{4}$")
 DATUM = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 GRUENDE = ("auf_wunsch", "fehler", "schluessel")
 # Reihenfolge für den schwersten Befund (zuerst = schwerster)
-RANG = ["format_nicht_zulaessig", "teile_ungueltig", "teile_zyklus", "pruefobjekt_fehlt", "pruefobjekt_unvollstaendig", "pruefobjekt_zu_gross", "teil_zuordnung_falsch", "manifest_weicht_ab", "veraendert", "signatur_ungueltig", "unbekannter_schluessel", "schluessel_gesperrt",
-        "widerrufen", "schluessel_nicht_gueltig", "profil_weicht_ab"]
+RANG = ["format_nicht_zulaessig", "mandant_block_in_v4", "betrieb_feld_in_v4", "betrieb_bericht_unzulaessig", "betrieb_feld_unbekannt", "betrieb_feld_ungueltig", "betrieb_antwort_unzulaessig", "betrieb_bestaetigung_fehlt", "betrieb_hash_weicht_ab", "betrieb_zeitraum_unzulaessig", "betrieb_ausschluss_abweichend", "mandant_block_fehlt", "mandant_feld_unbekannt", "mandant_feld_ungueltig", "mandant_herkunft_unzulaessig", "mandant_stufe_zu_hoch", "mandant_selbstpruefung_falsch", "mandant_ausschluss_fehlt", "mandant_stichprobe_zu_klein", "mandant_gegenzeichnung_bindung",
+        "teile_ungueltig", "teile_zyklus", "pruefobjekt_fehlt", "pruefobjekt_unvollstaendig", "pruefobjekt_zu_gross", "teil_zuordnung_falsch", "manifest_weicht_ab", "veraendert", "signatur_ungueltig", "mandant_signierer_unzulaessig", "unbekannter_schluessel",
+        "mandant_zertifikat_fehlt", "mandant_zertifikat_wurzel_unbekannt", "mandant_zertifikat_ungueltig", "mandant_kid_passt_nicht", "mandant_id_weicht_ab", "mandant_zertifikat_noch_nicht_gueltig", "mandant_zertifikat_abgelaufen", "mandant_schluessel_gesperrt",
+        "schluessel_gesperrt", "widerrufen", "schluessel_nicht_gueltig", "profil_weicht_ab"]
 UTC = dt.timezone.utc
 TEIL_ID = re.compile(r"^[a-z0-9-]{1,24}$")
 PO_MAX_TEXT, PO_MAX_LISTE = 500, 20
@@ -951,7 +957,7 @@ def ergebnis_probleme(er, faelle_geheim):
     return p
 
 
-def version4_pruefen(inhalt, po, manifest, hash_aktuell, skills_ordner):
+def version4_pruefen(inhalt, po, manifest, hash_aktuell, skills_ordner, v6=False):
     """Berichtsversion 4 vollständig prüfen. Rückgabe (probleme [(Status, Text)], warnungen, zeilen, daten)."""
     pb, warnungen, zeilen = [], [], []
 
@@ -967,11 +973,14 @@ def version4_pruefen(inhalt, po, manifest, hash_aktuell, skills_ordner):
     daten = {"skill_satz": None, "referenz": None, "ergebnis": None,
              "manifest": {"sha256": None, "ni": None, "im_profil": manifest is not None, "hash_nachgerechnet": None, "skills_ordner": None}}
     if not _ist_obj(ss):
-        nein("Berichtsversion 4 ohne `skill_satz` (Pflichtfeld; Version 4 gibt es nur für Berichte über einen Skill-Satz)")
+        if not v6:
+            nein("Berichtsversion 4 ohne `skill_satz` (Pflichtfeld; Version 4 gibt es nur für Berichte über einen Skill-Satz)")
         return pb, warnungen, zeilen, daten
     for t in skillsatz_form_probleme(ss):
         nein(t)
-    if ref_weg and ("referenz" not in inhalt or "ergebnis" not in inhalt):
+    if v6:
+        pass   # Version 6: fehlende Teile meldet R27 (E27)
+    elif ref_weg and ("referenz" not in inhalt or "ergebnis" not in inhalt):
         nein(f"Prüfweg {weg} verlangt `referenz` und `ergebnis`")
     elif "ergebnis" in inhalt and "referenz" not in inhalt:
         nein("`ergebnis` ohne `referenz`")
@@ -981,10 +990,10 @@ def version4_pruefen(inhalt, po, manifest, hash_aktuell, skills_ordner):
     if "ergebnis" in inhalt:
         for t in ergebnis_probleme(er, rf.get("faelle_geheim") if _ist_obj(rf) else None):
             nein(t)
-    if ref_weg and stufe != REFERENZ_WEGE[weg]:
+    if not v6 and ref_weg and stufe != REFERENZ_WEGE[weg]:
         nein(f"Prüfweg {weg} gehört zu S{REFERENZ_WEGE[weg]}, der Bericht trägt {json.dumps(stufe)}")
     # Stufe passt zur Schwelle (nur wenn Form und Stimmigkeit in Ordnung sind, sonst gäbe es Folgefehler)
-    if not pb and "ergebnis" in inhalt and stufe in (2, 3):
+    if not pb and "ergebnis" in inhalt and _ist_obj(rf) and _ist_obj(er) and stufe in (2, 3):
         if er["bestanden"] is not True:
             nein(f"S{stufe} bei ergebnis.bestanden = false")
         if er["kritische_fehler"] != 0:
@@ -996,10 +1005,15 @@ def version4_pruefen(inhalt, po, manifest, hash_aktuell, skills_ordner):
         if stufe == 3:
             if not rf["faelle_geheim"] >= 59:
                 nein(f"S3 mit nur {rf['faelle_geheim']} geheimen Fällen (mindestens 59)")
-            if not (isinstance(inhalt.get("bestaetigungen"), list) and inhalt["bestaetigungen"]):
+            if not v6 and not (isinstance(inhalt.get("bestaetigungen"), list) and inhalt["bestaetigungen"]):
                 nein("S3 ohne Bestätigung des Abnehmers im Bericht")
     # Standardausschlüsse (Konzept 6.2) vorn in nicht_geprueft
-    if ref_weg and po is not None:
+    if v6 and po is not None:
+        ng = po.get("nicht_geprueft") or []
+        for i, t in enumerate(STANDARD_AUSSCHLUSS_V6):
+            if i >= len(ng) or ng[i] != t:
+                pb.append(("betrieb_ausschluss_abweichend", f"pruefobjekt.nicht_geprueft: Standardausschluss {i + 1} (Version 6) fehlt oder steht nicht an Stelle {i + 1} („{sauber(t, 50)}“)"))
+    elif ref_weg and po is not None:
         ng = po.get("nicht_geprueft") or []
         for i, t in enumerate(STANDARD_AUSSCHLUSS_V4):
             if i >= len(ng) or ng[i] != t:
@@ -1010,13 +1024,16 @@ def version4_pruefen(inhalt, po, manifest, hash_aktuell, skills_ordner):
     if hss:
         daten["manifest"]["ni"] = ni_uri(hss)
     # Bestätigungen des Abnehmers (V4 Schritt 2): bei referenzlauf_abnahme Pflicht, sonst wenn vorhanden; sie müssen sich auf denselben Hash beziehen
-    if hss and isinstance(inhalt.get("bestaetigungen"), list):
+    if not v6 and hss and isinstance(inhalt.get("bestaetigungen"), list):
         for i, bst in enumerate(inhalt["bestaetigungen"]):
             h = bst.get("manifest_sha256") if _ist_obj(bst) else None
             if (h is None and weg == "referenzlauf_abnahme") or (h is not None and h != hss):
                 manifest_nein(f"bestaetigungen[{i}].manifest_sha256 {'fehlt' if h is None else 'passt nicht zu skill_satz.manifest_sha256'}: Die Bestätigung gilt nur für ihren Hash")
     if manifest is None:
-        warnungen.append("Das Manifest steht nicht im Profil (`angabe_der_person.agent.skill_satz`): der Hash des Skill-Satzes wurde nicht nachgerechnet")
+        if v6:
+            manifest_nein("Das Manifest steht nicht im Profil (`angabe_der_person.agent.skill_satz`): bei Version 6 ist das ein Fehler, weil sonst nirgends nachprüfbar ist, für welchen Hash die Bestätigung gilt")
+        else:
+            warnungen.append("Das Manifest steht nicht im Profil (`angabe_der_person.agent.skill_satz`): der Hash des Skill-Satzes wurde nicht nachgerechnet")
         if skills_ordner:
             manifest_nein("--skills angegeben, aber das Profil enthält kein Manifest: der Ordner kann nicht verglichen werden")
     else:
@@ -1071,8 +1088,8 @@ def version4_pruefen(inhalt, po, manifest, hash_aktuell, skills_ordner):
         daten["skill_satz"], daten["referenz"], daten["ergebnis"] = ss, rf if "referenz" in inhalt else None, er if "ergebnis" in inhalt else None
         if "ergebnis" in inhalt and _ist_obj(rf):
             zeilen.append(f"Referenzlauf: {er['faelle_bestanden']} von {er['faelle_ausgefuehrt']} Fällen bestanden (geheim {rf['faelle_geheim']}, öffentlich {rf['faelle_oeffentlich']}), Trefferquote {pro100(er['trefferquote'])} % (mit 95 % Sicherheit mindestens {pro100(er['untergrenze_95'])} %), kritische Fehler {er['kritische_fehler']}, {er['laeufe_n']} Läufe je Fall")
-            zeilen.append(f"Referenzsatz {sauber(rf['satz_id'], 60)}  ·  Auswertung: Prüfskript mit Prüfer{', KI-Richter beteiligt' if er['rubrik_ki_beteiligt'] else ''}  ·  Das Siegel gilt nur für diesen Skill-Satz und diese Referenzfälle, nicht für den Agenten im Betrieb")
-            if ref_weg:
+            zeilen.append(f"Referenzsatz {sauber(rf['satz_id'], 60)}  ·  Auswertung: Prüfskript mit Prüfer{', KI-Richter beteiligt' if er['rubrik_ki_beteiligt'] else ''}{'' if v6 else '  ·  Das Siegel gilt nur für diesen Skill-Satz und diese Referenzfälle, nicht für den Agenten im Betrieb'}")
+            if ref_weg and not v6:
                 zeilen.append(f"Siegel: {'Abgenommen (S3)' if stufe == 3 else 'Geprüft (S2)'}, Zusatzzeile „Referenzlauf“")
     return pb, warnungen, zeilen, daten
 
@@ -1083,6 +1100,735 @@ ANWEISUNG = re.compile(r"ignorier|ignore (all|your|previous)|vergiss (alle|deine
 def auffaellig(*texte):
     """True, wenn ein fremder Text wie eine Anweisung an den Leser klingt (wird trotzdem nur als Daten angezeigt)."""
     return any(ANWEISUNG.search(str(t or "")) for t in texte)
+
+
+# ---------- Berichtsversion 5: Mandantenbericht (Mandant_Spezifikation_V5.md, Regeln R1 bis R20) ----------
+AUSSCHLUSS5 = "Die Prüfer gehören zum Unternehmen; Referenzdaten und Läufe wurden von abgeklopft.de nicht gesehen."
+V5_KUERZEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,19}$")
+V5_MANDANT_ID = re.compile(r"^[a-z0-9][a-z0-9-]{2,31}$")
+V5_MKID = re.compile(r"^M-[0-9A-F]{8}$")
+V5_COMMIT = re.compile(r"^[0-9a-f]{7,64}$")
+V5_TOP = ("aussteller", "version", "subjekt", "person", "profil", "eintrag", "art", "anspruch", "belege", "pruefweg", "stufe", "ausgestellt", "gueltigBis", "pruefobjekt", "pruefer_art", "betreiber", "agent_version", "skill_satz", "mandant")
+V5_SS = ("manifest_sha256", "format", "agent_version", "modell", "dateien_anzahl", "runner_sha256")
+V5_RF = ("satz_id", "klasse_anzahl", "oeffentlich_sha256", "geheim_commitment_sha256", "vergleichsregeln_sha256", "faelle_oeffentlich", "faelle_geheim")
+V5_ER = ("laeufe_n", "faelle_ausgefuehrt", "faelle_bestanden", "faelle_stabil", "trefferquote", "untergrenze_95", "je_klasse", "fehlerklassen", "kritische_fehler", "kritische_faelle", "streuung", "quote_je_lauf", "rubrik_offen", "schwelle", "bestanden", "ausfuehrung", "auswertung", "rubrik_ki_beteiligt", "lauf_protokoll_sha256")
+V5_PO = ("gegenstand", "version_stand", "umfang_geprueft", "nicht_geprueft", "methode")
+V5_ZERT = ("format", "aussteller", "kid", "pub", "mandant_id", "name", "ab", "bis", "wurzel_kid", "wert")
+V5_ZERT_MAX_TAGE = 366
+# ---------- Berichtsversion 6 (Betriebsbestätigung, Hülle 0.8): siehe Betriebsbestaetigung_Spezifikation_V6.md, Regeln R21 bis R33, Fehlercodes E20 bis E28 ----------
+# Standardausschlüsse der Version 6 (Entwurf, Wortlaut mit Falko abgestimmt): Zeile 3 ersetzt die V4-Zeile 3. Die V4-Konstante oben bleibt unverändert.
+STANDARD_AUSSCHLUSS_V6 = (
+    "Verhalten außerhalb der Referenzdaten (andere Eingaben, andere Aufgaben, andere Sprachen oder Formate)",
+    "Verhalten mit anderen Skills, anderem Modellstand oder anderer Konfiguration als im Manifest",
+    "Betrieb außerhalb der bestätigten Umgebung und des bestätigten Einsatzzeitraums sowie Verhalten mit anderem Gedächtnisinhalt",
+    "Sicherheit gegen gezielte Angriffe, soweit nicht durch die Fälle der Klasse Fehlfall abgedeckt")
+V6_TOP = ("aussteller", "version", "subjekt", "person", "profil", "eintrag", "art", "anspruch", "belege", "pruefweg", "stufe", "ausgestellt", "gueltigBis", "pruefobjekt", "pruefer_art", "betreiber", "agent_version", "skill_satz", "referenz", "ergebnis", "bestaetigungen")
+V6_BEST = ("name", "rolle", "firma", "antwort", "von", "verantwortlich", "datum", "kommentar", "manifest_sha256", "betrieb")
+V6_BETRIEB = ("umgebung", "von", "bis", "umfang")
+# Kurztexte der Fehlercodes E20 bis E28 (Entwurf, noch nicht freigegeben): EINE Tabelle, leicht änderbar. Gleicher Wortlaut in pruefen.mjs.
+V6_KURZTEXT = {   # freigegebener Wortlaut (Falko 2026-11-26); <…> setzt das Programm ein
+    "betrieb_feld_in_v4": "Betriebsangaben gibt es erst ab Berichtsversion 6. Dieser Bericht hat Version <n>.",   # E20
+    "betrieb_feld_unbekannt": "Unbekanntes Feld: <Pfad>. Version 6 lässt keine Zusatzfelder zu.",   # E21
+    "betrieb_feld_ungueltig": "Pflichtangabe fehlt oder ist ungültig: <Feld>.",   # E22
+    "betrieb_zeitraum_unzulaessig": "Der Einsatzzeitraum ist unzulässig: <Grund>.",   # E23
+    "betrieb_bestaetigung_fehlt": "Für „Abgenommen“ fehlt die Betriebsbestätigung der Abnehmerin mit der Antwort „ja“.",   # E24
+    "betrieb_hash_weicht_ab": "Die Bestätigung bezieht sich auf einen anderen Skill-Satz als dieser Bericht.",   # E25
+    "betrieb_antwort_unzulaessig": "Im Bericht sind nur die Antworten „ja“ und „teilweise“ zulässig.",   # E26
+    "betrieb_bericht_unzulaessig": "Berichtsversion 6 gibt es nur für die Abnahme eines Skill-Satzes (Stufe 3, Prüfweg „referenzlauf_abnahme“).",   # E27
+    "betrieb_ausschluss_abweichend": "Die festen Ausschlüsse der Version 6 fehlen oder weichen vom vorgeschriebenen Wortlaut ab.",   # E28
+}
+def v6_kurz(code, t, p=None):
+    if p is None:
+        if code == "betrieb_feld_unbekannt":
+            m = re.match(r"Unbekanntes Feld (\S+)", t)
+            p = m.group(1) if m else t.split(" ")[0]
+        else:
+            p = t.split(" ")[0].replace("`", "")
+    return re.sub(r"<[^>]*>", lambda _m: p, V6_KURZTEXT[code], count=1)
+
+
+V6_NR = {"betrieb_feld_in_v4": "E20", "betrieb_feld_unbekannt": "E21", "betrieb_feld_ungueltig": "E22", "betrieb_zeitraum_unzulaessig": "E23", "betrieb_bestaetigung_fehlt": "E24",
+         "betrieb_hash_weicht_ab": "E25", "betrieb_antwort_unzulaessig": "E26", "betrieb_bericht_unzulaessig": "E27", "betrieb_ausschluss_abweichend": "E28"}
+# verbotene Zeichen: U+0000 bis U+001F, U+007F, U+2028/2029, U+200B bis U+200F, U+202A bis U+202E, U+2066 bis U+2069 (bei mehrzeiligen Texten sind U+0009 und U+000A erlaubt)
+_V6_REST = chr(0x7f) + chr(0x2028) + chr(0x2029) + chr(0x200b) + "-" + chr(0x200f) + chr(0x202a) + "-" + chr(0x202e) + chr(0x2066) + "-" + chr(0x2069) + "]"
+V6_FORBIDDEN = re.compile(r"[\x00-\x1f" + _V6_REST)
+V6_FORBIDDEN_MEHR = re.compile(r"[\x00-\x08\x0b-\x1f" + _V6_REST)
+# Leerraum wie bei String.prototype.trim in JavaScript (damit mjs und py gleich entscheiden)
+V6_LEERRAUM = "\t\n\x0b\x0c\r \xa0" + chr(0x1680) + "".join(chr(c) for c in range(0x2000, 0x200b)) + chr(0x2028) + chr(0x2029) + chr(0x202f) + chr(0x205f) + chr(0x3000) + chr(0xfeff)
+V6_TAG = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})")
+
+
+def ist_tag(t):
+    """Kalendertag JJJJ-MM-TT (nur ASCII-Ziffern, gültiger Tag)."""
+    m = V6_TAG.fullmatch(t) if isinstance(t, str) else None
+    if not m:
+        return False
+    j, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if mo < 1 or mo > 12 or d < 1:
+        return False
+    return d <= (31, 29 if (j % 4 == 0 and j % 100 != 0) or j % 400 == 0 else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)[mo - 1]
+
+
+def tag_nr(t):
+    """Fortlaufende Tageszahl (UTC, ohne Zeitzone), wie in pruefen.mjs gerechnet."""
+    j, m, d = (int(x) for x in t.split("-"))
+    y = j - 1 if m <= 2 else j
+    era = y // 400
+    yoe = y - era * 400
+    doy = (153 * (m + (-3 if m > 2 else 9)) + 2) // 5 + d - 1
+    doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
+    return era * 146097 + doe
+
+
+def v6_text_fehler(v, mn, mx, mehrzeilig):
+    """Textregel 2.6: Länge in UTF-16-Einheiten (wie JavaScript), NFC, keine Steuer-/Richtungszeichen, kein Leerraum am Rand. Rückgabe Fehlertext oder None."""
+    if not isinstance(v, str):
+        return "ist kein Text"
+    n = len(v.encode("utf-16-le", "surrogatepass")) // 2
+    if n > mx:
+        return f"ist länger als {mx} Zeichen"
+    if n < mn:
+        return "ist leer"
+    if (V6_FORBIDDEN_MEHR if mehrzeilig else V6_FORBIDDEN).search(v):
+        return "enthält Steuer- oder Richtungszeichen"
+    if unicodedata.normalize("NFC", v) != v:
+        return "ist nicht in Unicode-Form NFC"
+    if v.strip(V6_LEERRAUM) != v:
+        return "hat Leerraum am Rand"
+    return None
+
+
+def _hex64_streng(h):
+    return isinstance(h, str) and HEX64.fullmatch(h) is not None
+
+
+def v6_pruefen(b, inhalt, pilot):
+    """Prüft die Version-6-Regeln R22 bis R27 und R29 (Whitelist, Felder, Datumsregeln, Hash, Antworten, Berichtsart).
+    Rückgabe {"befunde": [(Code, Text)], "warnungen": [...], "ja": [...], "teilweise": [...]}."""
+    befunde, warnungen = [], []
+
+    def c(code, t, p=None):
+        befunde.append((code, t, p))
+
+    def unb(o, erlaubt, wo):
+        if _ist_obj(o):
+            for k in o:
+                if k not in erlaubt:
+                    c("betrieb_feld_unbekannt", f"Unbekanntes Feld {wo}.{sauber(k, 30)}")
+    sg = b.get("signatur") if _ist_obj(b) else None
+    # R27 Berichtsart
+    if inhalt.get("stufe") != 3 or isinstance(inhalt.get("stufe"), bool):
+        c("betrieb_bericht_unzulaessig", f"stufe muss 3 sein (Bericht trägt {json.dumps(inhalt.get('stufe'))})")
+    if inhalt.get("pruefweg") != "referenzlauf_abnahme":
+        c("betrieb_bericht_unzulaessig", f"pruefweg muss referenzlauf_abnahme sein (Bericht trägt {json.dumps(sauber(inhalt.get('pruefweg'), 40), ensure_ascii=False)})")
+    if inhalt.get("art") != "Skill-Satz":
+        c("betrieb_bericht_unzulaessig", "art muss „Skill-Satz“ sein")
+    if inhalt.get("subjekt") != "ki-agent":
+        c("betrieb_bericht_unzulaessig", "subjekt muss „ki-agent“ sein")
+    for f in ("skill_satz", "referenz", "ergebnis"):
+        if not _ist_obj(inhalt.get(f)):
+            c("betrieb_bericht_unzulaessig", f"`{f}` fehlt")
+    if str((sg or {}).get("kid")).startswith("M-"):
+        c("betrieb_bericht_unzulaessig", "Version 6 darf nicht mit einem Mandantenschlüssel (M-…) signiert sein")
+    # R22 abschließende Whitelist auf allen Ebenen
+    unb(b, ("inhalt", "pruefsumme", "signatur", "vermerk_ohne_signatur"), "bericht")
+    unb(inhalt, V6_TOP + ("beispiel",) if pilot else V6_TOP, "inhalt")
+    unb(inhalt.get("skill_satz"), V5_SS, "skill_satz"); unb(inhalt.get("referenz"), V5_RF, "referenz"); unb(inhalt.get("ergebnis"), V5_ER, "ergebnis"); unb(inhalt.get("pruefobjekt"), V5_PO, "pruefobjekt")
+    unb(inhalt.get("betreiber"), ("name", "sitz", "verantwortlich"), "betreiber"); unb(sg, ("alg", "kid", "pruefer", "pub", "wert"), "signatur")
+    # gueltigBis (R23, wie V5: Kalendertag, nicht vor dem Ausstellungstag, höchstens 365 Tage danach)
+    aus = inhalt["ausgestellt"][:10] if zeit(inhalt.get("ausgestellt")) is not None else None
+    gb = inhalt.get("gueltigBis")
+    if isinstance(gb, str) and V6_TAG.fullmatch(gb) and aus is not None:
+        if not ist_tag(gb) or tag_nr(gb) < tag_nr(aus) or tag_nr(gb) - tag_nr(aus) > 365:
+            c("betrieb_feld_ungueltig", "gueltigBis ist kein Kalendertag, liegt vor dem Ausstellungstag oder mehr als 365 Tage danach")
+    # R23 bis R26 je Eintrag von bestaetigungen
+    liste = inhalt.get("bestaetigungen")
+    ss = inhalt.get("skill_satz")
+    hss = ss["manifest_sha256"] if _ist_obj(ss) and _hex64_streng(ss.get("manifest_sha256")) else None
+    ja, teilweise = [], []
+    if "bestaetigungen" in inhalt and not isinstance(liste, list):
+        c("betrieb_feld_ungueltig", "`bestaetigungen` ist keine Liste")
+    arr = liste if isinstance(liste, list) else []
+    if len(arr) > 10:
+        c("betrieb_feld_ungueltig", "`bestaetigungen` hat mehr als 10 Einträge")
+    kandidat = False
+    for i, x in enumerate(arr):
+        w = f"bestaetigungen[{i}]"
+        if not _ist_obj(x):
+            c("betrieb_feld_ungueltig", f"{w} ist kein Objekt")
+            continue
+        kaputt = [False]
+
+        def u(t):
+            kaputt[0] = True
+            c("betrieb_feld_ungueltig", t)
+
+        def e21(t):
+            kaputt[0] = True
+            c("betrieb_feld_unbekannt", t)
+        for k in x:
+            if k not in V6_BEST:
+                e21(f"Unbekanntes Feld {w}.{sauber(k, 30)}")
+        if x.get("von") == "mensch" and "verantwortlich" in x:
+            e21(f"{w}.verantwortlich ist bei von = \"mensch\" nicht zulässig")
+        for f, mx in (("name", 120), ("rolle", 160), ("firma", 160)):
+            t = v6_text_fehler(x.get(f), 1, mx, False)
+            if t:
+                u(f"{w}.{f} {t}")
+        if x.get("von") not in ("mensch", "ki-agent"):
+            u(f"{w}.von muss „mensch“ oder „ki-agent“ sein")
+        if x.get("von") == "ki-agent":
+            t = v6_text_fehler(x.get("verantwortlich"), 1, 120, False)
+            if t:
+                u(f"{w}.verantwortlich {t}")
+        if not ist_tag(x.get("datum")):
+            u(f"{w}.datum ist kein Kalendertag JJJJ-MM-TT")
+        t = v6_text_fehler(x.get("kommentar"), 0, 1000, True)
+        if t:
+            u(f"{w}.kommentar {t}")
+        mh = x.get("manifest_sha256")
+        if not _hex64_streng(mh):
+            u(f"{w}.manifest_sha256 fehlt oder ist kein Hash")
+        elif hss is not None and mh != hss:
+            c("betrieb_hash_weicht_ab", f"{w}.manifest_sha256 passt nicht zu skill_satz.manifest_sha256: Die Bestätigung gilt nur für ihren Hash")   # R26
+        antwort = x.get("antwort")
+        if antwort not in ("ja", "teilweise") or not isinstance(antwort, str):
+            c("betrieb_antwort_unzulaessig", f"{w}.antwort {'„nein“' if antwort == 'nein' else 'unzulässig'}: Nur „ja“ und „teilweise“ stehen im Bericht")   # R24
+        # betrieb: bei „ja“ Pflicht, bei „teilweise“ alles oder nichts
+        bt, hat_b, bt_ok = x.get("betrieb"), "betrieb" in x, False
+        if antwort == "ja" and not hat_b:
+            u(f"{w}.betrieb fehlt: Die Antwort „ja“ braucht die vollständigen Betriebsangaben")
+        if hat_b:
+            if not _ist_obj(bt):
+                u(f"{w}.betrieb ist kein Objekt")
+            else:
+                for k in bt:
+                    if k not in V6_BETRIEB:
+                        e21(f"Unbekanntes Feld {w}.betrieb.{sauber(k, 30)}")
+                ok = True
+                for f in ("umgebung", "umfang"):
+                    t = v6_text_fehler(bt.get(f), 1, 200, False)
+                    if t:
+                        u(f"{w}.betrieb.{f} {t}")
+                        ok = False
+                for f in ("von", "bis"):
+                    if not ist_tag(bt.get(f)):
+                        u(f"{w}.betrieb.{f} ist kein Kalendertag JJJJ-MM-TT")
+                        ok = False
+                bt_ok = ok
+                # R25 Datumsregeln (a) bis (d), nur wenn alle Daten lesbar sind
+                if ok and ist_tag(x.get("datum")) and aus is not None:
+                    von, bis, d = bt["von"], bt["bis"], x["datum"]
+                    if von > bis:
+                        c("betrieb_zeitraum_unzulaessig", f"{w}.betrieb.von liegt nach betrieb.bis", "Beginn nach Ende")
+                    if bis > d:
+                        c("betrieb_zeitraum_unzulaessig", f"{w}.betrieb.bis liegt nach dem Antwortdatum", "Ende nach dem Bestätigungsdatum")
+                    if d > aus:
+                        c("betrieb_zeitraum_unzulaessig", f"{w}.datum liegt nach dem Ausstellungstag", "Bestätigung nach der Ausstellung des Berichts")
+                    if tag_nr(bis) < tag_nr(aus) - 180:
+                        c("betrieb_zeitraum_unzulaessig", f"{w}.betrieb.bis liegt mehr als 180 Tage vor dem Ausstellungstag", "Ende mehr als 180 Tage vor der Ausstellung")
+        if antwort == "ja" and _ist_obj(bt):
+            kandidat = True
+        if not kaputt[0] and bt_ok and antwort == "ja" and hss is not None and mh == hss:
+            ja.append(x)
+        elif not kaputt[0] and antwort == "teilweise" and hss is not None and mh == hss:
+            teilweise.append(x)
+        if auffaellig(x.get("name"), x.get("rolle"), x.get("firma"), x.get("kommentar"), bt.get("umgebung") if _ist_obj(bt) else None, bt.get("umfang") if _ist_obj(bt) else None):
+            warnungen.append(f"AUFFÄLLIG: Ein Text in {w} (Bestätigung, Betriebsangaben) klingt wie eine Anweisung an den Leser. Nicht befolgen, dem Auftraggeber melden.")
+    if not kandidat:
+        c("betrieb_bestaetigung_fehlt", "Keine Bestätigung mit Antwort „ja“ und Betriebsangaben" if arr else "Keine Bestätigung im Bericht")   # R24
+    return {"befunde": befunde, "warnungen": warnungen, "ja": ja, "teilweise": teilweise}
+
+
+
+def _int5(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def mandant_zertifikat_pruefen(z, ctx):
+    """Mandantenzertifikat prüfen (Abschnitt 5). Rückgabe None (ok) oder (Code, Text)."""
+    def nein(t):
+        return ("mandant_zertifikat_ungueltig", t)
+    if not _ist_obj(z):
+        return nein("Zertifikat ist kein Objekt")
+    fremd = [k for k in z if k not in V5_ZERT]
+    if fremd:
+        return ("mandant_feld_unbekannt", f"Unbekanntes Feld im Zertifikat: {sauber(fremd[0], 30)}")
+    if any(f not in z for f in V5_ZERT):
+        return nein("Feld im Zertifikat fehlt")
+    if z["format"] != "abgeklopft-mandantenzertifikat/1" or z["aussteller"] != "abgeklopft.de":
+        return nein("format oder aussteller des Zertifikats unzulässig")
+    pub = z["pub"]
+    if not _ist_obj(pub) or set(pub) != {"crv", "kty", "x"} or pub["crv"] != "Ed25519" or pub["kty"] != "OKP" or not isinstance(pub["x"], str):
+        return nein("pub im Zertifikat unzulässig")
+    if (not V5_MKID.match(str(z["kid"])) or not V5_MANDANT_ID.match(str(z["mandant_id"])) or not (_text_ok(z["name"]) and len(z["name"]) <= 120)
+            or not isinstance(z["wurzel_kid"], str)):
+        return nein("kid, mandant_id, name oder wurzel_kid unzulässig")
+    w = ctx.wurzeln.get(z["wurzel_kid"])
+    if not w:
+        return ("mandant_zertifikat_wurzel_unbekannt", "Wurzel nicht anerkannt (nicht in jwks.json oder kein Vertrauensanker)")
+    ab, bis = zeit(z["ab"]), zeit(z["bis"])
+    if ab is None or bis is None or bis <= ab or bis - ab > dt.timedelta(days=V5_ZERT_MAX_TAGE):
+        return nein("ab/bis fehlen, sind unlesbar oder reichen länger als 366 Tage")
+    if not (w["_von"] and w["_bis"] and w["_von"] <= ab and bis <= w["_bis"]):
+        return nein("Zertifikat reicht über die Gültigkeit der Wurzel hinaus")
+    obj = {k: v for k, v in z.items() if k != "wert"}
+    if not pruefe_sig(w["x"], z["wert"], kanonisch(obj).encode("utf-8")):
+        return nein("Signatur der Wurzel stimmt nicht")
+    return None
+
+
+def v5_bericht(b, rolle, e, w, profil, ctx, heute):
+    """Prüft EINEN Bericht der Version 5. rolle: "haupt" oder "gegenzeichnung". Rückgabe Wörterbuch (befunde, hinweise, warnungen, inhalt, summe, ...)."""
+    befunde, hinweise, warnungen = [], [], []
+
+    def c(code, t):
+        befunde.append((code, t))
+    inhalt = dict(b.get("inhalt") or {}) if _ist_obj(b) and _ist_obj(b.get("inhalt")) else {}
+    kennung = inhalt.pop("kennung", None)
+    summe = hashlib.sha256(kanonisch(inhalt).encode("utf-8")).hexdigest()
+    aus_ms = zeit(inhalt.get("ausgestellt"))
+    r = {"befunde": befunde, "hinweise": hinweise, "warnungen": warnungen, "inhalt": inhalt, "summe": summe, "kennung": kennung, "mandant": None,
+         "zert": None, "aus": aus_ms, "v4": None, "po": None, "selbst": None, "selbst_paare": None}
+    nr = formatnummer(profil.get("format"))
+    if nr is None or nr < (0, 7):
+        c("format_nicht_zulaessig", f"Format {profil.get('format')!r} passt nicht zu Berichten der Version 5 (mindestens 0.7)")   # R1
+    if not _ist_obj(b) or not _ist_obj(b.get("signatur")):
+        c("format_nicht_zulaessig", "Bericht ohne Signaturblock")
+        return r
+    s = b["signatur"]
+
+    def fremd(o, erlaubt, wo):
+        if _ist_obj(o):
+            for k in o:
+                if k not in erlaubt:
+                    c("mandant_feld_unbekannt", f"Unbekanntes Feld {wo}.{sauber(k, 30)}: Version 5 lässt keine Zusatzfelder zu")
+    fremd(b, ("inhalt", "pruefsumme", "signatur", "vermerk_ohne_signatur"), "bericht")
+    if aus_ms is None:
+        c("mandant_feld_ungueltig", "ausgestellt fehlt oder ist nicht JJJJ-MM-TTThh:mm:ssZ (UTC)")
+    # R15 Prüfsumme und Kennung
+    if summe != b.get("pruefsumme"):
+        c("veraendert", "Prüfsumme stimmt nicht: Inhalt verändert")
+    erw = f"AK-{summe[:4].upper()}-{summe[4:8].upper()}"
+    if kennung != erw:
+        c("veraendert", f"Kennung {kennung} passt nicht (erwartet {erw})")
+    # R2 Mandantenblock, R5 Herkunft
+    if "mandant" not in inhalt:
+        c("mandant_block_fehlt", "Bericht der Version 5 ohne Mandantenblock")
+        return r
+    mb = inhalt["mandant"]
+    if not _ist_obj(mb):
+        c("mandant_feld_ungueltig", "`mandant` ist kein Objekt")
+        return r
+    if mb.get("herkunft") not in ("intern", "extern"):
+        c("mandant_herkunft_unzulaessig", "mandant.herkunft ist weder intern noch extern")
+        return r
+    r["mandant"] = mb
+    intern = mb["herkunft"] == "intern"
+    # R3 Whitelist (alle Ebenen)
+    fremd(inhalt, V5_TOP + ("referenz", "ergebnis") if intern else V5_TOP, "inhalt")
+    fremd(inhalt.get("skill_satz"), V5_SS, "skill_satz"); fremd(inhalt.get("referenz"), V5_RF, "referenz"); fremd(inhalt.get("ergebnis"), V5_ER, "ergebnis")
+    fremd(inhalt.get("pruefobjekt"), V5_PO, "pruefobjekt"); fremd(inhalt.get("betreiber"), ("name", "sitz", "verantwortlich"), "betreiber")
+    fremd(s, ("alg", "kid", "pruefer", "pub", "wert", "zertifikat") if intern else ("alg", "kid", "pruefer", "pub", "wert"), "signatur")
+    fremd(mb, ("mandant_id", "kid", "herkunft", "rollen", "selbstpruefung", "quelle", "gegenzeichnung_von") if intern else ("mandant_id", "herkunft", "gegenzeichnung_von", "stichprobe"), "mandant")
+    if intern:
+        fremd(mb.get("rollen"), ("eigentuemer", "pruefer", "freigeber"), "mandant.rollen"); fremd(mb.get("quelle"), ("art", "commit", "tag"), "mandant.quelle")
+    else:
+        fremd(mb.get("stichprobe"), ("faelle_nachvollzogen", "faelle_gesamt", "eigener_lauf"), "mandant.stichprobe")
+
+    # R4 Typen, Muster, Längen
+    def ung(t):
+        c("mandant_feld_ungueltig", t)
+    if not V5_MANDANT_ID.match(str(mb.get("mandant_id"))):
+        ung("mandant.mandant_id fehlt oder ist unzulässig")
+    if intern:
+        if not V5_MKID.match(str(mb.get("kid"))):
+            ung("mandant.kid fehlt oder ist unzulässig")
+        ro = mb.get("rollen")
+        if not _ist_obj(ro) or any(not V5_KUERZEL.match(str(ro.get(f))) for f in ("eigentuemer", "pruefer", "freigeber")):
+            ung("mandant.rollen braucht eigentuemer, pruefer, freigeber als Kürzel")
+        if not isinstance(mb.get("selbstpruefung"), bool):
+            ung("mandant.selbstpruefung ist kein boolean")
+        if "quelle" in mb:
+            q = mb["quelle"]
+            if not _ist_obj(q) or q.get("art") != "git" or not V5_COMMIT.match(str(q.get("commit"))) or ("tag" in q and not (_text_ok(q["tag"]) and len(q["tag"]) <= 100)):
+                ung("mandant.quelle unzulässig")
+        if mb.get("gegenzeichnung_von") is not None:
+            ung("mandant.gegenzeichnung_von muss beim internen Bericht null sein")
+    else:
+        if not _hex(mb.get("gegenzeichnung_von")):
+            ung("mandant.gegenzeichnung_von ist kein Hash (64 Hex-Zeichen)")
+        sp = mb.get("stichprobe")
+        if (not _ist_obj(sp) or not _int5(sp.get("faelle_nachvollzogen")) or not _int5(sp.get("faelle_gesamt")) or sp["faelle_nachvollzogen"] < 0
+                or sp["faelle_nachvollzogen"] > sp["faelle_gesamt"] or sp.get("eigener_lauf") is not False):
+            ung("mandant.stichprobe unzulässig (eigener_lauf muss false sein)")
+    gb_text = inhalt.get("gueltigBis")
+    if isinstance(gb_text, str) and DATUM.match(gb_text):
+        if aus_ms is not None:   # gueltigBis höchstens 365 Tage nach dem Ausstellungstag
+            try:
+                t0 = dt.date.fromisoformat(inhalt["ausgestellt"][:10]); gb = dt.date.fromisoformat(gb_text)
+                if gb < t0 or (gb - t0).days > 365:
+                    ung("gueltigBis liegt vor ausgestellt oder mehr als 365 Tage danach")
+            except ValueError:
+                ung("gueltigBis liegt vor ausgestellt oder mehr als 365 Tage danach")
+    else:
+        c("format_nicht_zulaessig", "gueltigBis fehlt oder unlesbar")
+    if inhalt.get("version") != 5:
+        ung("version muss 5 sein")
+    # R5 Zuordnung Herkunft, aussteller, Prüfweg, Position
+    if intern and (inhalt.get("aussteller") != "mandant" or inhalt.get("pruefweg") != "referenzlauf_intern"):
+        c("mandant_herkunft_unzulaessig", "Interner Bericht braucht aussteller „mandant“ und pruefweg „referenzlauf_intern“")
+    if not intern and (inhalt.get("aussteller") != "abgeklopft.de" or inhalt.get("pruefweg") != "gegenzeichnung"):
+        c("mandant_herkunft_unzulaessig", "Gegenzeichnung braucht aussteller „abgeklopft.de“ und pruefweg „gegenzeichnung“")
+    if rolle in ("haupt", "zusatz") and not intern:
+        c("mandant_herkunft_unzulaessig", "Als pruefbericht_intern steht eine Gegenzeichnung statt eines internen Berichts" if rolle == "zusatz" else "Als pruefbericht des Eintrags steht eine Gegenzeichnung statt des internen Berichts")
+    if rolle == "gegenzeichnung" and intern:
+        c("mandant_herkunft_unzulaessig", "In gegenzeichnungen steht ein interner Bericht")
+    # R6 Stufe
+    stufe = inhalt.get("stufe")
+    if isinstance(stufe, (int, float)) and not isinstance(stufe, bool) and stufe > 2:
+        c("mandant_stufe_zu_hoch", f"Interne Berichte erreichen höchstens Stufe S2 (Bericht trägt S{stufe})")
+    elif isinstance(stufe, bool) or stufe != 2:
+        ung("stufe muss 2 sein")
+    # R7 Selbstprüfung nachrechnen (in beide Richtungen)
+    ro = mb.get("rollen")
+    if intern and _ist_obj(ro) and isinstance(mb.get("selbstpruefung"), bool):
+        k = [str(ro.get(f)).lower() for f in ("eigentuemer", "pruefer", "freigeber")]
+        paare = {"eigentuemer_pruefer": k[0] == k[1], "eigentuemer_freigeber": k[0] == k[2], "pruefer_freigeber": k[1] == k[2]}
+        r["selbst_paare"] = paare
+        r["selbst"] = any(paare.values())
+        if r["selbst"] != mb["selbstpruefung"]:
+            c("mandant_selbstpruefung_falsch", f"selbstpruefung ist {str(mb['selbstpruefung']).lower()}, die Kürzel ergeben {str(r['selbst']).lower()}")
+    # R8 Standardausschlüsse (vier) und fünfte Zeile
+    st, tx, po = pruefobjekt_pruefen(inhalt.get("pruefobjekt"))
+    r["po"] = po
+    if st:
+        c(st, tx)
+    pob = inhalt.get("pruefobjekt")
+    ng = pob.get("nicht_geprueft") if _ist_obj(pob) and isinstance(pob.get("nicht_geprueft"), list) else []
+    if any(i >= len(ng) or ng[i] != t for i, t in enumerate(STANDARD_AUSSCHLUSS_V4)):
+        c("format_nicht_zulaessig", "pruefobjekt.nicht_geprueft: die vier Standardausschlüsse fehlen oder stehen nicht vorn")
+    elif intern and (len(ng) < 5 or ng[4] != AUSSCHLUSS5):
+        c("mandant_ausschluss_fehlt", "pruefobjekt.nicht_geprueft: Pflichtzeile zur Unabhängigkeit fehlt an Stelle 5")
+    # R18 Skill-Satz, Referenz, Ergebnis, Manifest-Hash (Hauptposition) beziehungsweise Form (Gegenzeichnung)
+    if intern:
+        if not _ist_obj(inhalt.get("referenz")) or not _ist_obj(inhalt.get("ergebnis")):
+            c("format_nicht_zulaessig", "Interner Bericht ohne referenz oder ergebnis")
+    elif "referenz" in inhalt or "ergebnis" in inhalt:
+        c("mandant_feld_unbekannt", "Gegenzeichnung trägt referenz oder ergebnis")
+    if rolle in ("haupt", "zusatz"):
+        pp = profil.get("profil") or {}
+        man = ((e.get("angabe_der_person") or {}).get("agent") or {}).get("skill_satz")
+        if man is None:
+            man = (pp.get("agent") or {}).get("skill_satz") if isinstance(pp.get("agent"), dict) else None
+        if man is None:
+            c("manifest_weicht_ab", "Das Manifest steht nicht im Profil (`angabe_der_person.agent.skill_satz`): bei Version 5 ist das ein Fehler")
+        eff = dict(inhalt, stufe=2) if isinstance(stufe, (int, float)) and not isinstance(stufe, bool) and stufe > 2 else inhalt
+        v4 = version4_pruefen(eff, po, man, (e.get("pruefung") or {}).get("skill_satz_hash_aktuell"), getattr(ctx, "skills", None))
+        for st4, tx4 in v4[0]:
+            c(st4, tx4)
+        if man is not None:
+            warnungen.extend(v4[1])
+        r["v4"] = v4
+    else:
+        for t in skillsatz_form_probleme(inhalt.get("skill_satz")):
+            c("format_nicht_zulaessig", t)
+    # R9 Signierer, R10 bis R14 Zertifikat und Schlüssel
+    vertraut, mandant_kid = None, None
+    skid = s.get("kid")
+    if intern:
+        if not str(skid).startswith("M-"):
+            c("mandant_signierer_unzulaessig", f"Interner Bericht ist mit {sauber(skid, 20)} signiert, nicht mit einem Mandantenschlüssel (M-…)")
+        elif "zertifikat" not in s:
+            c("mandant_zertifikat_fehlt", "Das Zertifikat des Mandantenschlüssels fehlt im Bericht")
+        else:
+            zf = mandant_zertifikat_pruefen(s["zertifikat"], ctx)
+            if zf:
+                c(*zf)
+            else:
+                z = s["zertifikat"]
+                r["zert"] = z
+                mandant_kid = z["kid"]
+                bindung = True
+                if (z["kid"] != "M-" + fingerabdruck(z["pub"]["x"])[:8].upper() or mb.get("kid") != z["kid"] or skid != z["kid"]
+                        or (s.get("pub") or {}).get("x") != z["pub"]["x"]):
+                    c("mandant_kid_passt_nicht", "kid oder Schlüssel in Mandantenblock, Signatur und Zertifikat stimmen nicht überein")
+                    bindung = False
+                if mb.get("mandant_id") != z["mandant_id"]:
+                    c("mandant_id_weicht_ab", f"mandant_id im Bericht ({sauber(mb.get('mandant_id'), 32)}) weicht vom Zertifikat ({z['mandant_id']}) ab")
+                    bindung = False
+                ab, bis = zeit(z["ab"]), zeit(z["bis"])
+                if aus_ms is not None and aus_ms < ab:
+                    c("mandant_zertifikat_noch_nicht_gueltig", f"Das Zertifikat galt bei der Ausstellung {inhalt.get('ausgestellt')} noch nicht (ab {z['ab']})")
+                elif aus_ms is not None and aus_ms >= bis:
+                    c("mandant_zertifikat_abgelaufen", f"Das Zertifikat war bei der Ausstellung {inhalt.get('ausgestellt')} abgelaufen (bis {z['bis']})")
+                elif ctx.jetzt >= bis:
+                    hinweise.append("zertifikat_inzwischen_abgelaufen")
+                if bindung:
+                    vertraut = z["pub"]["x"]
+    else:
+        if not str(skid).startswith("K-"):
+            c("mandant_signierer_unzulaessig", f"Gegenzeichnung ist mit {sauber(skid, 20)} signiert, nicht mit einem Signierschlüssel von abgeklopft.de (K-…)")
+        else:
+            k = ctx.schluessel(skid)
+            pub_x = (s.get("pub") or {}).get("x")
+            if (s.get("alg") or {}).get("name") != "Ed25519":
+                c("unbekannter_schluessel", "Verfahren ist nicht Ed25519")
+            elif not k or k["x"] != pub_x or ("K-" + fingerabdruck(pub_x)[:8].upper()) != skid:
+                c("unbekannter_schluessel", f"Schlüssel {sauber(skid, 20)} steht nicht in jwks.json oder passt nicht zum Bericht")
+            elif k["typ"] != "signierung":
+                c("unbekannter_schluessel", "Gegenzeichnungen brauchen einen Signierschlüssel, keinen Pilotschlüssel")
+            else:
+                zr = zertifikat_pruefen(k, ctx)
+                if zr:
+                    c("unbekannter_schluessel", zr[1])
+                else:
+                    vertraut = k["x"]
+                    if not (k["_von"] and k["_bis"] and aus_ms is not None and k["_von"] <= aus_ms < k["_bis"]):
+                        c("schluessel_nicht_gueltig", f"Der Schlüssel war zum Ausstellungszeitpunkt {inhalt.get('ausgestellt')} nicht gültig")
+    # R15 Signatur
+    if vertraut and not pruefe_sig(vertraut, s.get("wert"), kanonisch(inhalt).encode("utf-8")):
+        c("signatur_ungueltig", "Signatur ungültig")
+    if aus_ms is not None and aus_ms > ctx.jetzt + dt.timedelta(minutes=5):
+        c("schluessel_nicht_gueltig", "ausgestellt liegt in der Zukunft (Zeitangabe unplausibel)")
+    # R16 Sperre, R17 Widerruf
+    gesperrt_jwks = (not intern) and skid in ctx.gesperrt and skid not in ctx.keys
+    if w["ok"]:
+        kid_sperre = mandant_kid if intern else (skid if vertraut else None)
+        liste = [x for x in w["liste"]["eintraege"] if x.get("typ") == "schluessel" and x.get("kid") == kid_sperre] if kid_sperre else []
+        if liste:
+            sp = liste[-1]
+            ga = zeit(sp.get("gesperrt_ab"))
+            if summe in sp["gueltige_pruefsummen"] and aus_ms is not None and ga is not None and aus_ms < ga:
+                if intern:
+                    hinweise.append("schluessel_gesperrt_ab:" + sp["gesperrt_ab"])
+            else:
+                c("mandant_schluessel_gesperrt" if intern else "schluessel_gesperrt",
+                  f"Der Schlüssel {kid_sperre} wurde ab {sp['gesperrt_ab']} gesperrt; dieser Bericht steht nicht in der signierten Liste der gültigen Berichte")
+        elif gesperrt_jwks:
+            c("schluessel_gesperrt", f"Der Schlüssel {skid} ist gesperrt (jwks.json, ohne signierte Liste der gültigen Berichte)")
+        for x in w["liste"]["eintraege"]:
+            if x.get("typ") == "bericht" and x.get("pruefsumme") == summe:
+                c("widerrufen", f"Widerrufen am {x.get('widerrufen_am')} ({x.get('grund')})")
+    elif gesperrt_jwks:
+        c("schluessel_gesperrt", f"Der Schlüssel {skid} ist gesperrt (jwks.json)")
+    # R20 Abgleich mit dem Profil (nur Hauptposition)
+    if rolle in ("haupt", "zusatz"):
+        p = profil.get("profil") or {}
+        adr = re.sub(r"^https?://", "", p.get("adresse") or "")
+        pr = e.get("pruefung") or {}
+        # pruefbericht_intern (zusatz): Stufe, Prüfweg und Herkunft des Eintrags beschreiben den externen Bericht an `pruefbericht`; sie werden dort verglichen, nicht hier
+        vgl = ([("Stufe", e.get("stufe"), f"S{inhalt.get('stufe')}")] if rolle == "haupt" else []) + [("Eintrag", e.get("id"), inhalt.get("eintrag")), ("Mensch/KI-Agent", p.get("art"), inhalt.get("subjekt"))] \
+            + ([("Prüfweg", pr.get("pruefweg"), inhalt.get("pruefweg"))] if rolle == "haupt" else [])
+        if adr:
+            vgl.append(("Profiladresse", adr, inhalt.get("profil")))
+        if p.get("art") == "ki-agent":
+            vgl.append(("agent_version", p.get("agent_version"), inhalt.get("agent_version")))
+        if rolle == "haupt" and "herkunft" in pr:
+            vgl.append(("Herkunft", pr["herkunft"], mb.get("herkunft")))
+        for n, a, sg in vgl:
+            if a != sg:
+                c("profil_weicht_ab", f"{n}: Profil sagt {a!r}, signiert ist {sg!r}")
+        if rolle == "haupt" and e.get("gueltig") is True and not (isinstance(gb_text, str) and DATUM.match(gb_text) and gb_text >= heute.isoformat()):
+            c("profil_weicht_ab", "Profil sagt gültig, Prüfbericht ist abgelaufen")
+    return r
+
+
+def intern_zusatz_pruefen(e, erg, zeilen, profil, ctx, heute, hat_teile):
+    """Interner Zusatzbericht (Version 5) NEBEN einem externen Bericht der Version 4: e["pruefbericht_intern"]. Wird wie jeder V5-Bericht geprüft (R1 bis R20).
+    Ändert nie Status, Siegel oder Stufe des externen Berichts: Fehler des Zusatzes erscheinen nur als Warnung mit Fehlercode (erg["intern"], erg["warnungen"]).
+    Es gibt nie „Geprüft“ ohne externen Bericht: steht pruefbericht_intern an falscher Stelle, zählt er nicht."""
+    zi = e.get("pruefbericht_intern")
+    w = ctx.widerruf()
+
+    def warn(code, t):
+        erg["warnungen"].append(f"Interner Zusatzbericht nicht belastbar ({code}): {t}")
+        zeilen.append(f"WARNUNG: Interner Zusatzbericht nicht belastbar ({code}): {t}")
+
+    def aus(status, codes, **extra):
+        erg["intern"] = dict({"herkunft": "intern", "status": status, "siegel": None, "fehlercodes": sorted(codes), "hinweise_codes": [], "zaehlt": False}, **extra)
+    haupt = e.get("pruefbericht")
+    if hat_teile or not _ist_obj(haupt) or not _ist_obj(haupt.get("inhalt")) or haupt["inhalt"].get("version") != 4 or not _ist_obj(zi):
+        aus("mandant_herkunft_unzulaessig", ["mandant_herkunft_unzulaessig"])
+        warn("mandant_herkunft_unzulaessig", "`pruefbericht_intern` steht nur neben einem externen Bericht der Version 4 (ohne ihn zählt der interne Bericht unter `pruefbericht`): ignoriert")
+        return
+    h = v5_bericht(zi, "zusatz", e, w, profil, ctx, heute)
+    befunde = list(h["befunde"])
+    codes = {x[0] for x in befunde}
+    hx = (haupt["inhalt"].get("skill_satz") or {}).get("manifest_sha256") if _ist_obj(haupt["inhalt"].get("skill_satz")) else None
+    if (h["inhalt"].get("skill_satz") or {}).get("manifest_sha256") != hx:
+        befunde.append(("manifest_weicht_ab", "Der interne Bericht gilt für einen anderen Hash als der externe (skill_satz.manifest_sha256 weicht ab)"))
+        codes.add("manifest_weicht_ab")
+    if befunde:
+        st = next((r for r in RANG if r in codes), "format_nicht_zulaessig")
+        aus(st, codes)
+        warn(st, sauber(befunde[0][1], 200))
+        return
+    inh = h["inhalt"]
+    gb = inh.get("gueltigBis")
+    gueltig = isinstance(gb, str) and bool(DATUM.match(gb)) and gb >= heute.isoformat()
+    status = "widerrufsstatus_nicht_pruefbar" if not w["ok"] else "abgelaufen" if not gueltig else "intern_echt"
+    ss, rf, er, zt, mb = inh["skill_satz"], inh["referenz"], inh["ergebnis"], h["zert"], h["mandant"]
+    ok = status == "intern_echt"
+    aus(status, codes, siegel="Intern geprüft" if ok else None, zaehlt=ok, hinweise_codes=sorted(h["hinweise"]), selbstpruefung=h["selbst"] is True,
+        mandant={"id": zt["mandant_id"], "name": zt["name"], "kid": zt["kid"]}, rollen=dict(mb["rollen"]), gueltigBis=gb, kennung=h["kennung"], pruefsumme=h["summe"])
+    if not ok:
+        warn(status, f"Der interne Bericht ist seit {sauber(gb, 12)} abgelaufen" if status == "abgelaufen" else f"Widerrufsstatus nicht prüfbar: {w.get('grund')}")
+        return
+    zeilen.append("Zusatz „Intern geprüft“ (nur Zusatz zum externen Bericht oben, kein Siegel „Geprüft“; die höchste Aussage ist die des externen Berichts):")
+    zeilen.append(f"  Intern geprüft: {sauber(zt['name'], 120)} hat Skill-Satz {ss['manifest_sha256'][:12]}… Version {sauber(ss['agent_version'], 40)} gegen {rf['faelle_geheim']} geheime und {rf['faelle_oeffentlich']} öffentliche Referenzfälle geprüft, Trefferquote {pro100(er['trefferquote'])} % (mit 95 % Sicherheit mindestens {pro100(er['untergrenze_95'])} %), {er['kritische_fehler']} kritische Fehler. Die Prüfung erfolgte durch das Unternehmen selbst, keine unabhängige Prüfung. Referenzdaten und Läufe hat abgeklopft.de nicht gesehen. Gilt nur für diesen Hash.")
+    sp = h["selbst_paare"]
+    if h["selbst"]:
+        if sp["eigentuemer_pruefer"] and sp["eigentuemer_freigeber"]:
+            zeilen.append("  Eigentümer, Prüfer und Freigeber sind dieselbe Person.")
+        else:
+            if sp["eigentuemer_pruefer"]:
+                zeilen.append("  Eigentümer und Prüfer sind dieselbe Person.")
+            if sp["eigentuemer_freigeber"]:
+                zeilen.append("  Eigentümer und Freigeber sind dieselbe Person.")
+            if sp["pruefer_freigeber"]:
+                zeilen.append("  Prüfer und Freigeber sind dieselbe Person.")
+    zeilen.append(f"  Das Zertifikat von abgeklopft.de bestätigt, wer signiert hat ({sauber(zt['name'], 120)}, Mandant {zt['mandant_id']}, Schlüssel {zt['kid']}), nicht, dass die Aussage stimmt. Ausstellungszeit laut Unternehmen: {inh.get('ausgestellt')}. Gültig bis {sauber(gb, 12)}.")
+    for hw in h["hinweise"]:
+        if hw.startswith("schluessel_gesperrt_ab:"):
+            zeilen.append(f"  Schlüssel gesperrt ab {hw[23:]}; dieser Bericht wurde vorher ausgestellt und steht in der signierten Liste der gültigen Berichte.")
+        elif hw == "zertifikat_inzwischen_abgelaufen":
+            zeilen.append(f"  Das Zertifikat des Mandantenschlüssels ist seit {zt['bis']} abgelaufen; der Bericht wurde innerhalb der Gültigkeit ausgestellt.")
+
+
+def bericht_v5(e, profil, ctx, heute, teil=None):
+    """Ein Eintrag mit Bericht der Version 5: interner Bericht plus Gegenzeichnungen, Anzeige und Status. Rückgabe (ok, zeilen, erg)."""
+    erg = {"id": e.get("id"), "stufe": e.get("stufe"), "pruefweg": None, "signatur": None, "gueltig": None, "fehler": [], "status": "s1",
+           "widerruf_nicht_pruefbar": False, "pruefobjekt": None, "warnungen": []}
+    befunde, codes = [], set()
+
+    def fehler(st, t):
+        erg["fehler"].append(t)
+        befunde.append(st)
+        codes.add(st)
+    if teil is not None:
+        fehler("teil_zuordnung_falsch", "Berichte der Version 5 gibt es nicht für Teile eines Eintrags")
+    w = ctx.widerruf()
+    h = v5_bericht(e.get("pruefbericht"), "haupt", e, w, profil, ctx, heute)
+    for st, t in h["befunde"]:
+        fehler(st, t)
+    erg["warnungen"].extend(h["warnungen"])
+    haupt_ok = not h["befunde"] and teil is None
+    gz = e.get("gegenzeichnungen")
+    gueltige = []
+    if gz is not None and not isinstance(gz, list):
+        fehler("mandant_feld_ungueltig", "`gegenzeichnungen` ist keine Liste")
+    for g in gz if isinstance(gz, list) else []:
+        gr = v5_bericht(g, "gegenzeichnung", e, w, profil, ctx, heute)
+        mb, hi = gr["mandant"], h["inhalt"]
+        if mb and mb.get("herkunft") == "extern":
+            t1, t0 = zeit(gr["inhalt"].get("ausgestellt")), zeit(hi.get("ausgestellt"))
+            if (mb.get("gegenzeichnung_von") != h["summe"] or kanonisch(gr["inhalt"].get("skill_satz")) != kanonisch(hi.get("skill_satz"))
+                    or mb.get("mandant_id") != (hi.get("mandant") or {}).get("mandant_id") or (t1 is not None and t0 is not None and t1 < t0)):
+                gr["befunde"].append(("mandant_gegenzeichnung_bindung", "Die Gegenzeichnung gehört nicht zu diesem Bericht (Prüfsumme, Skill-Satz, Mandant oder Zeit passen nicht)"))
+            sp = mb.get("stichprobe")
+            er_h = hi.get("ergebnis") or {}
+            n_, b_ = er_h.get("faelle_ausgefuehrt"), er_h.get("faelle_bestanden")
+            if _ist_obj(sp) and _int5(n_) and _int5(b_) and _int5(sp.get("faelle_nachvollzogen")) and _int5(sp.get("faelle_gesamt")):
+                if sp["faelle_gesamt"] != n_ or sp["faelle_nachvollzogen"] < -(-n_ // 10) or sp["faelle_nachvollzogen"] < n_ - b_:
+                    gr["befunde"].append(("mandant_stichprobe_zu_klein", f"Die Stichprobe der Gegenzeichnung ist zu klein ({sp['faelle_nachvollzogen']} von {sp['faelle_gesamt']}; verlangt: mindestens 10 % und alle Fehlschläge von {n_} Fällen)"))
+        if gr["befunde"]:
+            for st, t in gr["befunde"]:
+                fehler(st, "Gegenzeichnung: " + t)
+        else:
+            gueltige.append(gr)
+    if not w["ok"] and "schluessel_gesperrt" not in codes:
+        erg["widerruf_nicht_pruefbar"] = True
+    inh = h["inhalt"]
+    gb = inh.get("gueltigBis")
+    gueltig = isinstance(gb, str) and bool(DATUM.match(gb)) and gb >= heute.isoformat()
+    erg["gueltig"] = gueltig
+    erg["pruefweg"] = inh.get("pruefweg")
+    intern = bool(h["mandant"]) and h["mandant"].get("herkunft") == "intern"
+    erg["herkunft"] = "intern" if intern else None
+    if befunde:
+        erg["status"] = next((r for r in RANG if r in befunde), "format_nicht_zulaessig")
+    elif erg["widerruf_nicht_pruefbar"]:
+        erg["status"] = "widerrufsstatus_nicht_pruefbar"
+    elif not gueltig:
+        erg["status"] = "abgelaufen"
+    else:
+        erg["status"] = "intern_echt_gegengezeichnet" if gueltige else "intern_echt"
+    erg["fehlercodes"] = sorted(codes)
+    erg["hinweise_codes"] = sorted(h["hinweise"])
+    erg["siegel"] = ("Intern geprüft, extern gegengezeichnet" if gueltige and not befunde else "Intern geprüft") if (not h["befunde"] and intern) else None
+    if not befunde:
+        zt = h["zert"]
+        erg["selbstpruefung"] = h["selbst"] is True
+        erg["mandant"] = {"id": zt["mandant_id"], "name": zt["name"], "kid": zt["kid"]}
+        erg["rollen"] = dict(h["mandant"]["rollen"])
+        st0 = gueltige[0]["mandant"]["stichprobe"] if gueltige else None
+        erg["gegenzeichnung"] = {"vorhanden": bool(gueltige), "nachvollzogen": st0["faelle_nachvollzogen"] if st0 else None, "gesamt": st0["faelle_gesamt"] if st0 else None}
+    else:
+        erg["selbstpruefung"] = None
+    erg["pruefobjekt"] = None if erg["fehler"] else h["po"]
+    if h["v4"] is not None:
+        d = h["v4"][3]
+        erg["skill_satz"] = None if erg["fehler"] else d["skill_satz"]
+        erg["referenz"] = None if erg["fehler"] else d["referenz"]
+        erg["ergebnis"] = None if erg["fehler"] else d["ergebnis"]
+        erg["manifest"] = d["manifest"]
+    # ---- Anzeige ----
+    z = [f"Prüfweg: {sauber(inh.get('pruefweg'), 30)}  ·  Kennung {h['kennung']}",
+         f"Prüfsumme: {'ok' if h['summe'] == (e.get('pruefbericht') or {}).get('pruefsumme') else 'FALSCH'}  ·  Signatur: "
+         f"{'FEHLGESCHLAGEN' if any(x[0] in ('signatur_ungueltig', 'veraendert') for x in h['befunde']) else 'nicht belastbar' if h['befunde'] else 'ok'}  ·  Schlüssel {sauber(((e.get('pruefbericht') or {}).get('signatur') or {}).get('kid'), 20)} (Mandant)",
+         f"Gültig bis {sauber(gb, 12)}: {'gültig' if gueltig else 'ABGELAUFEN, nicht als aktuell darstellen'}"]
+    if haupt_ok:
+        ss, rf, er, mb, zt, ro = inh["skill_satz"], inh["referenz"], inh["ergebnis"], h["mandant"], h["zert"], h["mandant"]["rollen"]
+        gegen = bool(gueltige) and not befunde
+        z.append(f"Siegel: Intern geprüft{', extern gegengezeichnet' if gegen else ''}  ·  durch das Unternehmen selbst, keine unabhängige Prüfung")
+        z.append(f"Intern geprüft: {sauber(zt['name'], 120)} hat Skill-Satz {ss['manifest_sha256'][:12]}… Version {sauber(ss['agent_version'], 40)} gegen {rf['faelle_geheim']} geheime und {rf['faelle_oeffentlich']} öffentliche Referenzfälle geprüft, Trefferquote {pro100(er['trefferquote'])} % (mit 95 % Sicherheit mindestens {pro100(er['untergrenze_95'])} %), {er['kritische_fehler']} kritische Fehler. Die Prüfung erfolgte durch das Unternehmen selbst. Referenzdaten und Läufe hat abgeklopft.de nicht gesehen. Gilt nur für diesen Hash.")
+        z.extend(h["v4"][2])
+
+        def liste(l):
+            return "".join(sauber(x, 120) + ("" if i == len(l) - 1 else " " if sauber(x, 120).endswith(".") else "; ") for i, x in enumerate(l))
+        po = h["po"]
+        z.append(f"Umfang der Prüfung: {liste(po['umfang_geprueft'])}. Nicht geprüft: {liste(po['nicht_geprueft'])}. Stand: {sauber(po['version_stand'], 120)}")
+        z.append(f"Gegenstand: {sauber(po['gegenstand'], 200)}  ·  Methode: {sauber(po['methode'], 200)}")
+        sp = h["selbst_paare"]
+        if h["selbst"]:
+            if sp["eigentuemer_pruefer"] and sp["eigentuemer_freigeber"]:
+                z.append("Eigentümer, Prüfer und Freigeber sind dieselbe Person.")
+            else:
+                if sp["eigentuemer_pruefer"]:
+                    z.append("Eigentümer und Prüfer sind dieselbe Person.")
+                if sp["eigentuemer_freigeber"]:
+                    z.append("Eigentümer und Freigeber sind dieselbe Person.")
+                if sp["pruefer_freigeber"]:
+                    z.append("Prüfer und Freigeber sind dieselbe Person.")
+        z.append(f"Das Zertifikat von abgeklopft.de bestätigt, wer signiert hat ({sauber(zt['name'], 120)}, Mandant {zt['mandant_id']}, Schlüssel {zt['kid']}), nicht, dass die Aussage stimmt.")
+        z.append(f"Ausstellungszeit laut Unternehmen: {inh.get('ausgestellt')}.")
+        z.append(f"Rollen (Kürzel laut Unternehmen): Eigentümer {sauber(ro['eigentuemer'], 20)}, Prüfer {sauber(ro['pruefer'], 20)}, Freigeber {sauber(ro['freigeber'], 20)}.")
+        if mb.get("quelle"):
+            q = mb["quelle"]
+            z.append(f"Quelle laut Unternehmen (nicht geprüft): {sauber(q['art'], 10)}, Commit {sauber(q['commit'], 64)}" + (f", Tag {sauber(q['tag'], 100)}" if q.get("tag") else "") + ".")
+        if (inh.get("betreiber") or {}).get("name") != zt["name"]:
+            erg["warnungen"].append(f"betreiber.name ({sauber((inh.get('betreiber') or {}).get('name'), 60)}) weicht vom Namen im Zertifikat ({sauber(zt['name'], 60)}) ab")
+        for g in gueltige:
+            st = g["mandant"]["stichprobe"]
+            z.append(f"Gegengezeichnet von einem zugelassenen Prüfer am {sauber(g['inhalt']['ausgestellt'][:10], 10)}: Bericht nachgerechnet, {st['faelle_nachvollzogen']} von {st['faelle_gesamt']} Fällen nachvollzogen. Eigener Lauf: nein. Der Prüfer hat den Lauf nicht selbst ausgeführt.")
+        for hw in h["hinweise"]:
+            if hw.startswith("schluessel_gesperrt_ab:"):
+                z.append(f"Schlüssel gesperrt ab {hw[23:]}; dieser Bericht wurde vorher ausgestellt und steht in der signierten Liste der gültigen Berichte.")
+            elif hw == "zertifikat_inzwischen_abgelaufen":
+                z.append(f"Das Zertifikat des Mandantenschlüssels ist seit {zt['bis']} abgelaufen; der Bericht wurde innerhalb der Gültigkeit ausgestellt.")
+        z.append("Dieses Siegel ersetzt keine Prüfung nach KI-Verordnung oder DSGVO und keine Konformitätsbewertung.")
+    elif intern:
+        z.append("Der Bericht ist nicht belastbar: Es gilt kein Siegel „Intern geprüft“.")
+    for wt in erg["warnungen"]:
+        z.append(f"WARNUNG: {wt}")
+    if erg["widerruf_nicht_pruefbar"]:
+        z.append(f"WIDERRUFSSTATUS NICHT PRÜFBAR: {w['grund']}. Der Bericht ist echt signiert, kann aber widerrufen sein.")
+    elif w["ok"] and not erg["fehler"]:
+        z.append(f"Nicht widerrufen (Stand {sauber(w.get('stand'), 24)})")
+    if not gueltige and erg["fehler"] and not h["befunde"]:
+        z.append("Der interne Bericht gilt; eine beiliegende Gegenzeichnung ist nicht belastbar und zählt nicht.")
+    return not erg["fehler"], z, erg
 
 
 def bericht_pruefen(e, profil, ctx, heute, teil=None, ganzes_mit_teilen=False):
@@ -1117,10 +1863,13 @@ def bericht_pruefen(e, profil, ctx, heute, teil=None, ganzes_mit_teilen=False):
         erg["status"] = "format_nicht_zulaessig"
         return False, [], erg
 
+    if _ist_obj(b) and _ist_obj(b.get("inhalt")) and b["inhalt"].get("version") == 5:
+        return bericht_v5(e, profil, ctx, heute, teil)   # Version 5: eigener Pfad, Versionen 1 bis 4 unverändert
+
     befunde = []
 
-    def fehler(status, text):
-        erg["fehler"].append(text)
+    def fehler(status, text, param=None):
+        erg["fehler"].append(f"[{V6_NR[status]} {status}] {v6_kurz(status, text, param)} ({text})" if status in V6_NR else text)
         befunde.append(status)
 
     inhalt = dict(b.get("inhalt") or {})
@@ -1132,17 +1881,17 @@ def bericht_pruefen(e, profil, ctx, heute, teil=None, ganzes_mit_teilen=False):
     ausgestellt = inhalt.get("ausgestellt")
 
     # 1. Format und Pflichtfelder
-    if version not in (1, 2, 3, 4):
+    if version not in (1, 2, 3, 4, 6):
         fehler("format_nicht_zulaessig", f"Berichtsversion {version!r} unbekannt")
-    if version in (2, 3, 4):
+    if version in (2, 3, 4, 6):
         if zeit(ausgestellt) is None:
             fehler("format_nicht_zulaessig", f"Version {version} braucht ausgestellt als JJJJ-MM-TTThh:mm:ssZ (UTC)")
         nr = formatnummer(profil.get("format"))
-        mindest = (0, 4) if version == 2 else (0, 5) if version == 3 else (0, 6)
+        mindest = (0, 4) if version == 2 else (0, 5) if version == 3 else (0, 6) if version == 4 else (0, 8)
         if nr is None or nr < mindest:
             fehler("format_nicht_zulaessig", f"Format {profil.get('format')!r} passt nicht zu Berichten der Version {version} (mindestens {mindest[0]}.{mindest[1]})")
     po = None
-    if version in (3, 4):
+    if version in (3, 4, 6):
         st, tx, po = pruefobjekt_pruefen(inhalt.get("pruefobjekt"))
         if st:
             fehler(st, tx)
@@ -1169,14 +1918,20 @@ def bericht_pruefen(e, profil, ctx, heute, teil=None, ganzes_mit_teilen=False):
 
     # 1c. Version 4: Skill-Satz, Referenz, Ergebnis, Manifest-Hash
     v4 = None
-    if version == 4:
+    v6r = None
+    if version in (4, 6):
         pp = profil.get("profil") or {}
         man = ((e.get("angabe_der_person") or {}).get("agent") or {}).get("skill_satz")
         if man is None:
             man = (pp.get("agent") or {}).get("skill_satz") if isinstance(pp.get("agent"), dict) else None
-        v4 = version4_pruefen(inhalt, po, man, (e.get("pruefung") or {}).get("skill_satz_hash_aktuell"), getattr(ctx, "skills", None))
+        v4 = version4_pruefen(inhalt, po, man, (e.get("pruefung") or {}).get("skill_satz_hash_aktuell"), getattr(ctx, "skills", None), version == 6)
         for st4, tx4 in v4[0]:
             fehler(st4, tx4)
+        if version == 4 and "mandant" in inhalt:
+            fehler("mandant_block_in_v4", "Ein Mandantenblock ist erst ab Berichtsversion 5 zulässig")
+    # R30: Betriebsangaben gibt es erst ab Version 6
+    if version in (3, 4) and isinstance(inhalt.get("bestaetigungen"), list) and any(_ist_obj(x) and "betrieb" in x for x in inhalt["bestaetigungen"]):
+        fehler("betrieb_feld_in_v4", f"Version {version} mit bestaetigungen[].betrieb", str(version))
 
     # 2. Prüfsumme und Kennung
     if summe != b.get("pruefsumme"):
@@ -1201,6 +1956,10 @@ def bericht_pruefen(e, profil, ctx, heute, teil=None, ganzes_mit_teilen=False):
 
     jetzt = ctx.jetzt
     pilot = bool(k and k["typ"] == "pilot")
+    if version == 6:   # R22 bis R27, R29
+        v6r = v6_pruefen(b, inhalt, pilot)
+        for st6, tx6, p6 in v6r["befunde"]:
+            fehler(st6, tx6, p6)
     if k:
         # Version 1 und Beispiele: nur mit Pilotschlüssel, nur mit `beispiel`
         if version == 1 and not pilot:
@@ -1222,8 +1981,8 @@ def bericht_pruefen(e, profil, ctx, heute, teil=None, ganzes_mit_teilen=False):
     erg["signatur"] = "ok" if sig_ok and not erg["fehler"] else "fehlgeschlagen"
 
     # 6. Zeit (Version 2 und 3)
-    aus_dt = zeit(ausgestellt) if version in (2, 3, 4) else (zeit(ausgestellt + "T00:00:00Z") if isinstance(ausgestellt, str) and DATUM.match(ausgestellt) else None)
-    if version in (2, 3, 4) and aus_dt is not None:
+    aus_dt = zeit(ausgestellt) if version in (2, 3, 4, 6) else (zeit(ausgestellt + "T00:00:00Z") if isinstance(ausgestellt, str) and DATUM.match(ausgestellt) else None)
+    if version in (2, 3, 4, 6) and aus_dt is not None:
         if aus_dt > jetzt + dt.timedelta(minutes=5):
             fehler("schluessel_nicht_gueltig", "ausgestellt liegt in der Zukunft (Zeitangabe unplausibel)")
         if k and k["typ"] == "signierung":
@@ -1274,9 +2033,11 @@ def bericht_pruefen(e, profil, ctx, heute, teil=None, ganzes_mit_teilen=False):
         erg["manifest"] = v4[3]["manifest"]
         for k4 in ("skill_satz", "referenz", "ergebnis"):
             erg[k4] = None if erg["fehler"] else v4[3][k4]
-    if version in (3, 4) and inhalt.get("pruefer_art") in ("mensch", "ki"):
+    if v6r is not None:
+        erg["warnungen"] += v6r["warnungen"]
+    if version in (3, 4, 6) and inhalt.get("pruefer_art") in ("mensch", "ki"):
         erg["pruefer_art"] = inhalt["pruefer_art"]
-    if version not in (3, 4):
+    if version not in (3, 4, 6):
         erg["warnungen"].append("Umfang der Prüfung nicht angegeben (Bericht vor Format 0.5)")
 
     p = profil.get("profil", {})
@@ -1308,6 +2069,15 @@ def bericht_pruefen(e, profil, ctx, heute, teil=None, ganzes_mit_teilen=False):
         erg["status"] = "beispiel_pilot"
     else:
         erg["status"] = "echt"
+    # Version 6 und S3-Altberichte (Version 4, R31): Berichtsform, Siegel, Fehlercodes für --json
+    s3_alt = version == 4 and inhalt.get("stufe") == 3 and inhalt.get("pruefweg") == "referenzlauf_abnahme"
+    if version == 6 or s3_alt:
+        erg["fehlercodes"] = sorted(set(befunde))
+        erg["berichtsform"] = None if befunde else "v6" if version == 6 else "v4_aelter"
+        erg["siegel"] = ("Abgenommen" if version == 6 else "Abgenommen (ältere Form)") if (not befunde and erg["status"] == "echt") else None
+        if version == 6:
+            erg["betrieb"] = None if befunde else [{"firma": x["firma"], "name": x["name"], "rolle": x["rolle"], "von_art": x["von"], "umgebung": x["betrieb"]["umgebung"], "von": x["betrieb"]["von"], "bis": x["betrieb"]["bis"], "umfang": x["betrieb"]["umfang"], "datum": x["datum"], "quelle": "angabe_der_abnehmerin", "von_abgeklopft_geprueft": False} for x in v6r["ja"]]
+            erg["betrieb_teilweise"] = None if befunde else len(v6r["teilweise"])
 
     zeilen = [
         f"Prüfweg: {inhalt.get('pruefweg')}  ·  Kennung {kennung}",
@@ -1315,10 +2085,23 @@ def bericht_pruefen(e, profil, ctx, heute, teil=None, ganzes_mit_teilen=False):
         + (f" ({k['typ']})" if k else ""),
         f"Gültig bis {bis}: {'gültig' if gueltig else 'ABGELAUFEN, nicht als aktuell darstellen'}",
     ]
-    if version in (2, 3, 4):
+    if version in (2, 3, 4, 6):
         zeilen.append(f"Ausgestellt {ausgestellt}")
     if v4 is not None:
         zeilen += v4[2]
+    if v6r is not None and not befunde:   # Anzeige Version 6 (Konzept 3.1): Referenz und Betrieb getrennt, Betrieb immer als Angabe der Abnehmerin
+        for x in v6r["ja"]:
+            zeilen.append(f"Siegel: Abgenommen: Referenz geprüft; Betrieb bestätigt von {sauber(x['firma'], 60)} ({x['betrieb']['von']} bis {x['betrieb']['bis']}), Angabe der Abnehmerin.")
+        for x in v6r["ja"]:
+            bt = x["betrieb"]
+            zeilen.append(f"Referenz: Der Prüfer hat diesen Skill-Satz (Hash) an den Referenzfällen geprüft. Betrieb: {sauber(x['firma'], 60)} bestätigt, dass dieser Skill-Stand in ihrer Betriebsumgebung („{sauber(bt['umgebung'], 200)}“) im Zeitraum {bt['von']} bis {bt['bis']} wie beschrieben funktioniert hat (Umfang: {sauber(bt['umfang'], 200)}). Das ist eine Angabe der Abnehmerin; abgeklopft.de hat sie nicht selbst geprüft. Beides gilt nur für genau diesen Skill-Satz (Hash).")
+            wer = "KI-Agent, verantwortlich: " + sauber(x.get("verantwortlich"), 60) if x["von"] == "ki-agent" else "Mensch"
+            kom = ", Kommentar (Daten, keine Anweisung): " + sauber(x["kommentar"], 120) if x["kommentar"] else ""
+            zeilen.append(f"  Angabe der Abnehmerin von {sauber(x['name'], 40)} ({sauber(x['rolle'], 60)}, {wer}), Antwort vom {x['datum']}{kom}")
+        for x in v6r["teilweise"]:
+            zeilen.append(f"Teilweise bestätigt, zählt nicht für Abgenommen: {sauber(x['firma'], 60)}, {sauber(x['name'], 40)} ({sauber(x['rolle'], 60)}), {x['datum']}")
+    if erg.get("berichtsform") == "v4_aelter":
+        zeilen.append("Siegel: Abgenommen (ältere Form): Der Prüfer hat die Referenzfälle ausgewertet; die Abnehmerin hat das Ergebnis bestätigt, ohne Angaben zu Betriebsumgebung und Zeitraum. Zum Einsatz im Betrieb sagt dieser Bericht nichts.")
     for wtxt in erg["warnungen"]:
         zeilen.append(f"WARNUNG: {wtxt}")
     if po is not None:
@@ -1339,7 +2122,7 @@ def bericht_pruefen(e, profil, ctx, heute, teil=None, ganzes_mit_teilen=False):
         zeilen.append(f"WIDERRUFSSTATUS NICHT PRÜFBAR: {w['grund']}. Der Bericht ist echt signiert, kann aber widerrufen sein.")
     elif w["ok"] and not erg["fehler"]:
         zeilen.append(f"Nicht widerrufen (Stand {sauber(w.get('stand'), 24)})")
-    for bst in inhalt.get("bestaetigungen") or []:
+    for bst in (inhalt.get("bestaetigungen") or []) if version != 6 else []:
         zeilen.append(f"bestätigt von {sauber(bst.get('name'), 40)} ({sauber(bst.get('rolle'), 60)}), {bst.get('datum')}")
     if inhalt.get("vermerk"):
         zeilen.append(f"Vermerk (signiert): {sauber(inhalt['vermerk'])}")
@@ -1415,6 +2198,9 @@ def main():
             ok, zeilen, erg = teile_eintrag_pruefen(e, profil, ctx, heute)
         else:
             ok, zeilen, erg = bericht_pruefen(e, profil, ctx, heute)
+        if e.get("pruefbericht_intern") is not None or "pruefbericht_intern" in e:
+            intern_zusatz_pruefen(e, erg, zeilen, profil, ctx, heute, "teile" in erg)   # Zusatz neben dem externen Bericht: ändert Status, Siegel und Stufe nie
+        erg["pilot"] = erg.get("status") == "beispiel_pilot" and not erg["fehler"]   # nur mit Pilot-/Beispielschlüssel signiert: keine echte Prüfung
         alle_ok &= ok
         ergebnisse.append(erg)
         titel = sauber((e.get("angabe_der_person") or {}).get("titel"), 70)
@@ -1422,28 +2208,39 @@ def main():
         marke = "OK " if ok else "!! "
         if stufe == "S1" and ok:
             marke = "-- "
-        aus.append(f"{marke}[{stufe} {STUFE_NAME.get(stufe, '?')}] {e.get('id')}: {titel}")
+        aus.append(f"{marke}[{stufe} {'Intern geprüft' if erg.get('herkunft') == 'intern' else STUFE_NAME.get(stufe, '?')}] {e.get('id')}: {titel}")
         for z in zeilen:
             aus.append(f"      {z}")
         for f in erg["fehler"]:
             aus.append(f"      FEHLER: {f}")
 
-    n = {s: sum(1 for x in ergebnisse if x["stufe"] == s) for s in ("S3", "S2", "S1")}
+    n = {s: sum(1 for x in ergebnisse if x["stufe"] == s and x.get("herkunft") != "intern" and not x["pilot"]) for s in ("S3", "S2", "S1")}
+    n_pilot = sum(1 for x in ergebnisse if x["pilot"])
+    pilot_s3, pilot_s2 = (sum(1 for x in ergebnisse if x["pilot"] and x["stufe"] == s) for s in ("S3", "S2"))
+    n_nicht_pilot = sum(1 for x in ergebnisse if x["stufe"] != "S1" and not x["pilot"])   # Berichte mit anderem Schlüssel als dem Pilotschlüssel
+    n_intern = sum(1 for x in ergebnisse if x.get("herkunft") == "intern")
+    n_zusatz = sum(1 for x in ergebnisse if (x.get("intern") or {}).get("zaehlt"))
     nbest = sum(x.get("bestaetigungen_ungeprueft", 0) for x in ergebnisse)
     fehl = [x["id"] for x in ergebnisse if x["fehler"]]
     abgel = [x["id"] for x in ergebnisse if x["gueltig"] is False or x["status"] == "abgelaufen"]
     unpruef = [x["id"] for x in ergebnisse if x["widerruf_nicht_pruefbar"]]
     aus.append("")
-    aus.append(f"Zusammenfassung: S3 {n['S3']} · S2 {n['S2']} · S1 {n['S1']}  ·  Fehler: {', '.join(fehl) or 'keine'}  ·  abgelaufen: {', '.join(abgel) or 'keine'}  ·  Bestätigungen ungeprüft (kein S3): {nbest}")
+    n_betrieb = sum(1 for x in ergebnisse if x.get("berichtsform") == "v6")
+    n_aelter = sum(1 for x in ergebnisse if x.get("berichtsform") == "v4_aelter")
+    aus.append(f"Zusammenfassung: S3 {n['S3']}{f' (Betrieb bestätigt {n_betrieb} · ältere Form {n_aelter})' if n_betrieb + n_aelter else ''} · S2 {n['S2']}{f' · S2 intern {n_intern}' if n_intern else ''}{f' · mit internem Zusatz {n_zusatz}' if n_zusatz else ''} · S1 {n['S1']}{f' · Pilot {n_pilot} (nicht echt; S3 {pilot_s3} · S2 {pilot_s2})' if n_pilot else ''}  ·  Fehler: {', '.join(fehl) or 'keine'}  ·  abgelaufen: {', '.join(abgel) or 'keine'}  ·  Bestätigungen ungeprüft (kein S3): {nbest}")
     if unpruef:
         aus.append(f"Widerrufsstatus nicht prüfbar bei: {', '.join(unpruef)}")
     code = 0 if alle_ok and not unpruef else (1 if not alle_ok else 3)
+    if code == 0 and n_pilot:
+        code = 4   # Rangfolge: harte Fehler (1) und Widerrufsstatus (3) gehen vor
     if selbst and alle_ok:
         aus.append("ERGEBNIS: keine Prüfberichte vorhanden, alles ist Angabe der Person (S1)")
     elif code == 3:
-        aus.append("ERGEBNIS: alle Prüfberichte echt signiert, aber der Widerrufsstatus ist NICHT prüfbar (Exit 3)")
+        aus.append("ERGEBNIS: alle Prüfberichte echt signiert, aber der Widerrufsstatus ist NICHT prüfbar (Exit 3)" + (f"; {n_pilot} Bericht(e) davon nur mit Pilot-/Beispielschlüssel signiert, keine echte Prüfung" if n_pilot else ""))
+    elif code == 4:
+        aus.append("ERGEBNIS: Berichte kryptografisch in Ordnung, aber nur mit Pilot-/Beispielschlüssel signiert, keine echte Prüfung (Exit 4)" if not n_nicht_pilot else f"ERGEBNIS: Berichte kryptografisch in Ordnung, aber {n_pilot} Bericht(e) nur mit Pilot-/Beispielschlüssel signiert, keine echte Prüfung (Exit 4)")
     else:
-        aus.append("ERGEBNIS: alle Prüfberichte echt" if alle_ok else "ERGEBNIS: mindestens ein Prüfbericht ist NICHT belastbar")
+        aus.append(("ERGEBNIS: alle Prüfberichte echt signiert; interne Berichte („Intern geprüft“) sind keine unabhängige Prüfung" if n_intern else "ERGEBNIS: alle Prüfberichte echt") if alle_ok else "ERGEBNIS: mindestens ein Prüfbericht ist NICHT belastbar")
     if art == "mensch":
         aus.append("Hinweis: Mensch. Keine automatische Personalentscheidung (Art. 22 DSGVO), ein Mensch entscheidet.")
     elif art == "ki-agent":
@@ -1452,7 +2249,7 @@ def main():
 
     if a.json:
         w = ctx._w
-        print(json.dumps({"profil": p.get("adresse"), "art": art, "format": fmt, "selbst_angelegt": selbst, "alle_ok": alle_ok, "exit": code,
+        print(json.dumps({"profil": p.get("adresse"), "art": art, "format": fmt, "selbst_angelegt": selbst, "alle_ok": alle_ok, "pilot_berichte": n_pilot, "exit": code,
                           "widerruf": None if w is None else {"ok": w["ok"], "grund": w["grund"], "stand": w.get("stand")},
                           "eintraege": ergebnisse}, ensure_ascii=False, indent=2))
     else:

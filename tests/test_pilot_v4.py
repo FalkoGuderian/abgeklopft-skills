@@ -18,8 +18,12 @@ from cryptography.hazmat.primitives import serialization
 W = os.path.dirname(os.path.abspath(__file__)); R = os.path.dirname(W); ROOT = os.path.dirname(R)
 PILOT = os.path.join(ROOT, "pilot_skillsatz.json"); JWKS = os.path.join(ROOT, ".well-known", "jwks.json"); WID = os.path.join(ROOT, ".well-known", "widerruf.json")
 SKILL = os.path.join(ROOT, "skills", "skills", "abgeklopft-empfaenger")
-# md5 der unveränderten Beispielprofile, gemessen am 2026-11-24 im Hauptordner (die im Auftrag genannten Werte stimmten nicht mit den Dateien überein)
-MD5 = {"alex.json": "92185fa84b65ad1e7bdbdd2bf72f92e6", "belegleser.json": "39c2bf4d7f83a5ffcb30126e5b5c5d5b"}
+# md5 der Beispielprofile über den Inhalt OHNE das Feld `stand` (kanonisch: sortierte Schlüssel, kompakt, UTF-8), gemessen am 2026-11-26 an den Dateien vom 2026-11-24
+# (bis dahin md5 der Rohdatei 92185fa8… / 39c2bf4d…; `veroeffentlichen.ps1` schreibt `stand` bei jedem Deploy neu, die Rohdatei-md5 ist darum kein Maß für „unverändert“)
+MD5 = {"alex.json": "0889e6d2588009dbb7d80cb7a3f3de61", "belegleser.json": "87424bbcc693ae887e097aa289208529"}
+# Der Pilotbericht gilt für den Skill-Satz 0.4.0 (Commit 4649a6e, so veröffentlicht). Der Skill-Ordner im Arbeitsstand ist weiterentwickelt (0.6.0) und weicht
+# zu Recht vom Manifest ab; der Abgleich mit `--skills` läuft darum gegen den Stand dieses Commits (git archive), ohne den Bericht neu auszustellen.
+SKILL_COMMIT = "4649a6e"
 STD = ["Verhalten außerhalb der Referenzdaten (andere Eingaben, andere Aufgaben, andere Sprachen oder Formate)",
        "Verhalten mit anderen Skills, anderem Modellstand oder anderer Konfiguration als im Manifest",
        "Dauerhafte Korrektheit im Betrieb und Verhalten mit anderem Gedächtnisinhalt",
@@ -34,6 +38,22 @@ def pruef(b, n, d=""):
     global ok, fehl
     if b: ok += 1; print("  ok  ", n)
     else: fehl += 1; print("  FEHL", n, d)
+
+
+def md5_ohne_stand(pfad):
+    d = json.load(open(pfad, encoding="utf-8")); d.pop("stand", None)
+    return hashlib.md5(json.dumps(d, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def skill_stand_commit():
+    """Entpackt den Skill-Ordner des Commits SKILL_COMMIT in einen Temp-Ordner (None, wenn git oder der Commit fehlt)."""
+    ziel = tempfile.mkdtemp(prefix="skill_0_4_0_")
+    try:
+        a = subprocess.run(["git", "-C", R, "archive", SKILL_COMMIT, "skills/abgeklopft-empfaenger"], capture_output=True, check=True)
+        subprocess.run(["tar", "-x", "-C", ziel], input=a.stdout, check=True)
+        return os.path.join(ziel, "skills", "abgeklopft-empfaenger")
+    except Exception as ex:
+        print("  (Skill-Stand", SKILL_COMMIT, "nicht verfügbar:", ex, ")"); return None
 
 
 def skript(spr, skill="abgeklopft-empfaenger"): return os.path.join(R, "skills", skill, "scripts", "pruefen." + ("py" if spr == "py" else "mjs"))
@@ -95,17 +115,18 @@ pruef(inh0["referenz"]["faelle_geheim"] == 40 and inh0["referenz"]["faelle_oeffe
 pruef(inh0["pruefobjekt"]["nicht_geprueft"][:4] == STD, "die vier Standardausschlüsse stehen vorn in nicht_geprueft")
 pruef(pilot["format"] == "abgeklopft-nachweise/0.6" and E["pruefung"]["skill_satz_hash_aktuell"] == inh0["skill_satz"]["manifest_sha256"], "Hülle 0.6, aktueller Hash = Hash des Berichts")
 res = {}
+SKILL_0_4_0 = skill_stand_commit()
 for spr in ("py", "mjs"):
     c, e0, _ = lauf(spr, PILOT)
     res[spr] = e0
-    pruef(c == 0 and e0.get("status") == "beispiel_pilot" and e0.get("stufe") == "S2", f"{spr}: Pilotbericht echt (Beispiel), Exit 0, Gesamtstufe S2", f"{c} {e0.get('status')} {e0.get('fehler')}")
+    pruef(c == 4 and e0.get("status") == "beispiel_pilot" and e0.get("stufe") == "S2" and e0.get("pilot") is True, f"{spr}: Pilotbericht kryptografisch in Ordnung (Beispiel), Exit 4 (nur Pilotschlüssel, keine echte Prüfung), Gesamtstufe S2", f"{c} {e0.get('status')} {e0.get('fehler')}")
     m = e0.get("manifest") or {}
     pruef(m.get("hash_nachgerechnet") is True and m.get("sha256") == inh0["skill_satz"]["manifest_sha256"] and (e0.get("ergebnis") or {}).get("trefferquote") == inh0["ergebnis"]["trefferquote"], f"{spr}: Manifest-Hash nachgerechnet, Quote im Ergebnis")
     _, _, tx = lauf(spr, PILOT, json_aus=False)
     ug = str(round(inh0["ergebnis"]["untergrenze_95"] * 100, 1)).replace(".", ",").replace(",0", "")
     pruef("Siegel: Geprüft (S2), Zusatzzeile „Referenzlauf“" in tx and "40 geheim" in tx and "öffentlich 12" in tx and f"mindestens {ug} %" in tx and inh0["skill_satz"]["manifest_sha256"] in tx and all(s in tx for s in STD[:1]), f"{spr}: Text nennt Zusatzzeile Referenzlauf, Quote, Untergrenze, Fälle, Hash, Standardausschlüsse", tx[-700:])
-    c2, e2, _ = lauf(spr, PILOT, ["--skills", SKILL])
-    pruef(c2 == 0 and (e2.get("manifest") or {}).get("skills_ordner") == "stimmt", f"{spr}: --skills: der Skill-Ordner stimmt mit dem Manifest überein", f"{c2} {e2.get('fehler')}")
+    c2, e2, _ = lauf(spr, PILOT, ["--skills", SKILL_0_4_0]) if SKILL_0_4_0 else (None, {}, "")
+    if SKILL_0_4_0: pruef(c2 == 4 and (e2.get("manifest") or {}).get("skills_ordner") == "stimmt", f"{spr}: --skills: der Skill-Ordner (Stand {SKILL_COMMIT}) stimmt mit dem Manifest überein (Exit 4 wegen Pilotschlüssel)", f"{c2} {e2.get('fehler')}")
 pruef(res["py"].get("status") == res["mjs"].get("status") and res["py"].get("manifest") == res["mjs"].get("manifest"), "Python und Node: gleicher Status und gleicher Manifest-Befund")
 
 # ---------- 2. Fälschungen ----------
@@ -151,10 +172,10 @@ for spr in ("py", "mjs"):
 print("3. alex.json und belegleser.json")
 for n, soll in MD5.items():
     p = os.path.join(ROOT, n)
-    pruef(hashlib.md5(open(p, "rb").read()).hexdigest() == soll, f"{n}: md5 unverändert", hashlib.md5(open(p, "rb").read()).hexdigest())
+    pruef(md5_ohne_stand(p) == soll, f"{n}: Inhalt ohne `stand` unverändert (md5)", md5_ohne_stand(p))
     for spr in ("py", "mjs"):
         c, _, _ = lauf(spr, p, json_aus=False)
-        pruef(c == 0, f"{spr}: {n} wird mit Exit 0 geprüft", str(c))
+        pruef(c == 4, f"{spr}: {n} wird mit Exit 4 geprüft (Berichte nur mit Pilotschlüssel signiert, keine echte Prüfung)", str(c))
 
 # ---------- 4. nicht veröffentlichen ----------
 print("4. Veröffentlichung")

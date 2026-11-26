@@ -116,7 +116,18 @@ with tempfile.TemporaryDirectory() as tmp:
                 o2 = lauf(skript("abgeklopft-empfaenger", spr, ALT), spr, args + ["--json"])
                 # einzige gewollte Textänderung: ein Teil-Bericht darf jetzt auch Version 4 sein („Version 3 oder 4“); Status und Exit-Code bleiben gleich
                 glatt = lambda t: t.replace("Version 3 oder 4 sein", "Version 3 sein")
-                g1 = n.returncode == o.returncode and glatt(n.stdout) == o.stdout and glatt(n2.stdout) == o2.stdout and n2.returncode == o2.returncode
+                # zweite gewollte Änderung (0.6.0, P4): `--json` trägt neue Felder `pilot_berichte` und `pilot`; nur mit Pilotschlüssel signierte Berichte → Exit 4,
+                # eigene Ergebniszeile, getrennte Zählung in der Zusammenfassung. Alles andere muss gleich bleiben.
+                pil = " · Pilot " in n.stdout
+                ohne = lambda t: [z for z in glatt(t).split(chr(10)) if not (pil and z.startswith(("Zusammenfassung:", "ERGEBNIS:")))]
+                def jn(t):
+                    if not t.lstrip().startswith("{"): return t   # z. B. Exit 2: keine JSON-Ausgabe
+                    d = json.loads(glatt(t)); d.pop("pilot_berichte", None)
+                    if pil: d.pop("exit", None)
+                    for e0 in d.get("eintraege", []): e0.pop("pilot", None)
+                    return d
+                rc_ok = (n.returncode, n2.returncode) == (o.returncode, o2.returncode) or (pil and (n.returncode, n2.returncode, o.returncode, o2.returncode) == (4, 4, 0, 0))
+                g1 = rc_ok and ohne(n.stdout) == ohne(o.stdout) and jn(n2.stdout) == jn(o2.stdout) and (not pil or "keine echte Prüfung" in n.stdout or "NICHT belastbar" in n.stdout)
                 gleich += g1
                 if not g1:
                     pruef(False, f"Version 1–3 unverändert: Fall {x} {spr}", (n.stdout[:200], o.stdout[:200]))
@@ -131,10 +142,19 @@ with tempfile.TemporaryDirectory() as tmp:
                 a = ["--jwks", jw, "--heute", "2026-11-24"]
                 n = lauf(skript("abgeklopft-empfaenger", spr), spr, [datei] + a)
                 o = lauf(skript("abgeklopft-empfaenger", spr, ALT), spr, [datei] + a)
-                pruef(n.returncode == o.returncode and n.stdout == o.stdout, f"{os.path.basename(datei)} {spr}: Ausgabe und Exit-Code gleich wie 0.3.0", (n.stdout[:200], o.stdout[:200]))
+                # Beispielprofile tragen Berichte des Pilotschlüssels: seit 0.6.0 Exit 4, eigene Ergebniszeile, getrennte Zählung (siehe oben); sonst gleich
+                pil = " · Pilot " in n.stdout
+                ohne2 = lambda t: [z for z in t.split(chr(10)) if not (pil and z.startswith(("Zusammenfassung:", "ERGEBNIS:")))]
+                pruef((n.returncode == o.returncode or (pil and (n.returncode, o.returncode) == (4, 0))) and ohne2(n.stdout) == ohne2(o.stdout), f"{os.path.basename(datei)} {spr}: Ausgabe und Exit-Code gleich wie 0.3.0 (Ausnahme: Pilotzählung, Exit 4)", (n.stdout[:200], o.stdout[:200]))
                 n = lauf(skript("abgeklopft-empfaenger", spr), spr, [datei] + a + ["--json"])
                 o = lauf(skript("abgeklopft-empfaenger", spr, ALT), spr, [datei] + a + ["--json"])
-                pruef(n.stdout == o.stdout, f"{os.path.basename(datei)} {spr}: --json gleich wie 0.3.0")
+                def jn2(t):
+                    if not t.lstrip().startswith("{"): return t
+                    d = json.loads(t); d.pop("pilot_berichte", None)
+                    if pil: d.pop("exit", None)
+                    for e0 in d.get("eintraege", []): e0.pop("pilot", None)
+                    return d
+                pruef(jn2(n.stdout) == jn2(o.stdout), f"{os.path.basename(datei)} {spr}: --json gleich wie 0.3.0 (ohne die Felder pilot, pilot_berichte)")
 
         # ---------- 4: alter Leser gegen Version 4 ----------
         for nr in ("101", "102"):
@@ -159,7 +179,7 @@ for spr in ("py", "mjs"):
     h = [hashlib.sha256(open(skript(s, spr), "rb").read()).hexdigest() for s in ("abgeklopft-empfaenger", "abgeklopft-bewerber")]
     pruef(h[0] == h[1], f"pruefen.{spr} in beiden Skills gleich")
 for dat in (".claude-plugin/plugin.json", ".claude-plugin/marketplace.json"):
-    pruef('"version": "0.4.0"' in open(os.path.join(R, dat), encoding="utf-8").read(), f"{dat}: Version 0.4.0")
+    pruef('"version": "0.6.0"' in open(os.path.join(R, dat), encoding="utf-8").read(), f"{dat}: Version 0.6.0")
 
 print(f"\n{ok}/{ok+fehl} grün")
 sys.exit(1 if fehl else 0)

@@ -49,6 +49,13 @@ with tempfile.TemporaryDirectory() as tmp:
                 except Exception:
                     status = "?"
             pruef(p.returncode == erw["exit"] and status == erw["status"], name, f"Exit {p.returncode} (erwartet {erw['exit']}), Status {status} (erwartet {erw['status']}) {p.stderr[-200:]}")
+            # Zusatzerwartungen (0.6.0, Pilotberichte): Zahl der Pilotberichte im JSON, Textzeilen
+            if "pilot_berichte" in erw:
+                pj = json.loads(p.stdout) if p.stdout.strip().startswith("{") else {}
+                pruef(pj.get("pilot_berichte") == erw["pilot_berichte"] and pj.get("exit") == erw["exit"] and sum(1 for x in pj.get("eintraege", []) if x.get("pilot")) == erw["pilot_berichte"], name + " [pilot_berichte/exit im JSON]", str(pj.get("pilot_berichte")))
+                tx = subprocess.run([c for c in cmd if c != "--json"], capture_output=True, text=True, encoding="utf-8").stdout
+                for t in erw.get("text", []):
+                    pruef(t in tx, name + f" [Text: {t[:50]}]")
             # Zusatzerwartungen (Version 3): Prüfobjekt, pruefer_art, Teil-Id, Warnung, Textausgabe
             if "pruefobjekt" in erw:
                 po = e0.get("pruefobjekt")
